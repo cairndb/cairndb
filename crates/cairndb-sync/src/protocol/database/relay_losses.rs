@@ -36,6 +36,11 @@ struct LostBatches {
 }
 
 impl RelayLosses {
+    /// The relay has the batches of `id` again.
+    pub(super) fn found(&mut self, id: &DeviceId) {
+        self.batches.remove(id);
+    }
+
     pub(super) fn wakes_at(&self) -> Option<u64> {
         self.entries.ends_at()
     }
@@ -50,31 +55,43 @@ impl DatabaseSync {
     /// Compares the relay's new `heads` with the batches that it stored for this device or gave
     /// it. Its messages come in order, so an honest relay that lost nothing names no less.
     pub(super) fn note_lost_batches(&mut self, heads: &DatabaseHeads) {
-        let own = self.chains.iter().map(|(id, chain)| {
-            let waits = self.own_from(*id, 0).into_iter().min();
-            (*id, waits.map_or(chain.number, |first| first - 1))
-        });
-        let others = self.processed.iter();
-        let others = others
-            .filter(|(id, _)| !self.chains.contains_key(*id))
-            .map(|(id, number)| (*id, *number));
-        self.losses.batches = own
-            .chain(others)
-            .map(|(id, had)| {
-                let has = heads.batch_heads.get(&id).copied().unwrap_or(0);
-                (id, LostBatches { has, had })
+        let ids = self.chains.keys().chain(self.processed.keys());
+        self.losses.batches = ids
+            .map(|id| {
+                let has = heads.batch_heads.get(id).copied().unwrap_or(0);
+                let had = self.stored_or_given(id);
+                (*id, LostBatches { has, had })
             })
             .filter(|(_, lost)| lost.has < lost.had)
             .collect();
+        self.again_heads(heads);
+    }
+
+    /// The last batch of `id` that the relay stored for this device or gave it.
+    fn stored_or_given(&self, id: &DeviceId) -> u64 {
+        if let Some(chain) = self.chains.get(id) {
+            let waits = self.own_from(*id, 0).into_iter().min();
+            waits.map_or(chain.number, |first| first - 1)
+        } else {
+            self.processed.get(id).copied().unwrap_or(0)
+        }
+    }
+
+    /// The last of those that counts: up to a cut-off.
+    pub(super) fn last_stored(&self, id: &DeviceId) -> u64 {
+        self.up_to_cutoff(id, self.stored_or_given(id))
+    }
+
+    fn up_to_cutoff(&self, id: &DeviceId, number: u64) -> u64 {
+        let cutoff = self.list.state().cutoffs().get(id);
+        cutoff.map_or(number, |cutoff| cutoff.number.min(number))
     }
 
     /// Whether the relay lost batches of `id`. What is above a cut-off does not count, also when
     /// that came after the heads: the relay may delete it.
     pub(super) fn relay_lost_batches_of(&self, id: &DeviceId) -> bool {
-        self.losses.batches.get(id).is_some_and(|lost| {
-            let cutoff = self.list.state().cutoffs().get(id);
-            lost.has < cutoff.map_or(lost.had, |cutoff| cutoff.number.min(lost.had))
-        })
+        let lost = self.losses.batches.get(id);
+        lost.is_some_and(|lost| lost.has < self.up_to_cutoff(id, lost.had))
     }
 
     pub(super) fn relay_lost_batches(&self) -> bool {
@@ -82,10 +99,15 @@ impl DatabaseSync {
         ids.any(|id| self.relay_lost_batches_of(id))
     }
 
-    /// Whether the relay lacks batches that this device sealed with its present keys: it takes none
-    /// of the later ones. Those of earlier keys hold nothing back.
-    pub(super) fn relay_lost_own_batches(&self) -> bool {
-        self.own_ids.iter().any(|id| self.relay_lost_batches_of(id))
+    /// Whether the relay lacks batches of `id`, an id of this device's present keys.
+    pub(super) fn is_lost_own_id(&self, id: &DeviceId) -> bool {
+        self.own_ids.contains(id) && self.relay_lost_batches_of(id)
+    }
+
+    /// Whether the relay lacks batches that this device sealed with its present keys: new ones
+    /// wait until it has those again. Batches of earlier keys hold nothing back.
+    pub(super) fn waits_for_lost(&self) -> bool {
+        self.own_ids.iter().any(|id| self.is_lost_own_id(id))
     }
 
     /// The relay stored or gave the entries `hashes` since its last heads.
@@ -139,5 +161,6 @@ impl DatabaseSync {
         if self.losses.entries.tick(now) && self.relay_lacks_entries() {
             self.ask_for_heads();
         }
+        self.again_tick(now);
     }
 }

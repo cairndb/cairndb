@@ -10,10 +10,11 @@ use cairndb_core::{
 };
 use cairndb_crypto::{OsRandom, decrypt_stream, encrypt_stream, padded_length};
 use cairndb_sync::Compression;
-use cairndb_sync::batch::OwnChain;
+use cairndb_sync::batch::{Link, OwnChain};
 use cairndb_sync::device_list::{DeviceId, Entry as ListEntry, Hash, Kind as ListKind, SyncId};
 use cairndb_sync::protocol::{
-    Action, AskedChange, ContentKey, Event, Failed, NewKeysReason, NotLoaded, Notice, SyncState,
+    Action, AskedChange, ContentKey, Event, Failed, LoggedBatch, NewKeysReason, NotLoaded, Notice,
+    SyncState,
 };
 use cairndb_sync::report::ReportHeader;
 use cairndb_sync::snapshot::{
@@ -26,6 +27,63 @@ use super::host::{HostUpdate, SyncHost, no_random};
 use super::keys;
 use super::record::{keep_state, storage};
 use super::transport::{Blob, BlobAnswer, BlobRequest};
+
+/// Compares or reads batches under an id of this device's own, for the machine.
+fn own_batches(db: &mut Database, action: Action) -> Result<Option<Event<'static>>> {
+    Ok(match action {
+        Action::CompareOwn {
+            sync_id,
+            device_id,
+            number,
+            is_first,
+            follows,
+            transactions,
+        } => {
+            let made_here = db.made_batch(&device_id, number)?;
+            if !made_here && is_first {
+                log_a_copy(db);
+            }
+            let entries: Vec<Entry> = transactions.into_iter().map(Entry::from_bytes).collect();
+            let holds_all = !made_here && follows && db.compare_batch(&device_id, &entries)?;
+            Some(Event::OwnCompared {
+                sync_id,
+                device_id,
+                number,
+                made_here,
+                holds_all,
+            })
+        }
+        Action::ReadOwnBatches {
+            sync_id,
+            device_id,
+            numbers,
+            max_bytes,
+        } => {
+            let batches = db.batches_from_log(&device_id, numbers, max_bytes)?;
+            let batches = batches.into_iter().map(logged_batch).collect();
+            Some(Event::OwnBatchesRead {
+                sync_id,
+                device_id,
+                batches,
+            })
+        }
+        _ => None,
+    })
+}
+
+fn logged_batch((batch, entries): (SyncBatch, Vec<Entry>)) -> LoggedBatch {
+    LoggedBatch {
+        number: batch.number,
+        link: Link {
+            hash: batch.hash,
+            previous: batch.previous,
+            first_write: batch.first,
+            last_write: batch.last,
+            quarantined: batch.quarantined,
+        },
+        transactions: entries.into_iter().map(Entry::into_bytes).collect(),
+    }
+}
 
 /// The device list rows a step gives to keep, gathered to keep them with the step's other
 /// changes in one SQLite transaction: its entries, its grants, the entries it forgets, its
@@ -251,27 +309,8 @@ impl SyncHost {
                 sync_id,
                 transactions,
             } => events.extend(self.apply(db, sync_id, transactions)?),
-            Action::CompareOwn {
-                sync_id,
-                device_id,
-                number,
-                is_first,
-                follows,
-                transactions,
-            } => {
-                let made_here = db.made_batch(&device_id, number)?;
-                if !made_here && is_first {
-                    log_a_copy(db);
-                }
-                let entries: Vec<Entry> = transactions.into_iter().map(Entry::from_bytes).collect();
-                let holds_all = !made_here && follows && db.compare_batch(&device_id, &entries)?;
-                events.push(Event::OwnCompared {
-                    sync_id,
-                    device_id,
-                    number,
-                    made_here,
-                    holds_all,
-                });
+            action @ (Action::CompareOwn { .. } | Action::ReadOwnBatches { .. }) => {
+                events.extend(own_batches(db, action)?);
             }
             Action::Quarantine { transactions, .. } => {
                 let entries: Vec<Entry> = transactions.into_iter().map(Entry::from_bytes).collect();

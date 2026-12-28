@@ -898,6 +898,7 @@ impl Connection {
             }
             event @ (Event::CoreState { .. }
             | Event::OwnCompared { .. }
+            | Event::OwnBatchesRead { .. }
             | Event::IdNotOwned { .. }
             | Event::SetAside { .. }
             | Event::LeftStays { .. }
@@ -941,6 +942,15 @@ impl Connection {
             } => {
                 if let Some(db) = self.databases.get_mut(&sync_id) {
                     db.own_compared(device_id, number, made_here, holds_all, out);
+                }
+            }
+            Event::OwnBatchesRead {
+                sync_id,
+                device_id,
+                batches,
+            } => {
+                if let Some(db) = self.databases.get_mut(&sync_id) {
+                    db.own_batches_read(device_id, batches);
                 }
             }
             Event::IdNotOwned { sync_id } => {
@@ -1122,9 +1132,11 @@ impl Connection {
         let db = self.databases.get(sync_id)?;
         let long = may_take_longer(waiting.length, self.message_time());
         match requested {
-            Requested::Batches | Requested::Conflict(..) => db.fetches_least().then_some(Way::Down),
+            Requested::Batches | Requested::Conflict(..) | Requested::LookAgain(..) => {
+                db.fetches_least().then_some(Way::Down)
+            }
             Requested::Entries | Requested::Grants | Requested::Reports => Some(Way::Down),
-            Requested::Put(sent) => {
+            Requested::Put(sent) | Requested::PutAgain(sent) => {
                 (long && (sent.len() == 1 || db.sends_least())).then_some(Way::Up)
             }
             Requested::Append { .. } => long.then_some(Way::Up),
@@ -1577,6 +1589,19 @@ impl Connection {
             (Requested::Put(sent), Body::Results { results }) if results.len() == sent.len() => {
                 db.on_put_results(&sent, &results, now, out);
             }
+            (Requested::PutAgain(sent), Body::Results { results })
+                if results.len() == sent.len() =>
+            {
+                db.on_again_results(&sent, &results, now, out);
+            }
+            (
+                Requested::LookAgain(device_id, number),
+                Body::Batches {
+                    sync_id: id,
+                    batches,
+                    ..
+                },
+            ) if id == sync_id => db.on_look_again(device_id, number, &batches),
             (
                 Requested::Conflict(device_id, number),
                 Body::Batches {
@@ -1801,7 +1826,9 @@ impl Connection {
             (Handling::Retry, Value::Uint(wait)) => (*wait).clamp(MIN_RETRY, MAX_RETRY_WAIT),
             _ => self.options.retry_later,
         };
-        if let (Requested::Put(sent), ErrorCode::QuotaExceeded) = (requested, code) {
+        if let (Requested::Put(sent) | Requested::PutAgain(sent), ErrorCode::QuotaExceeded) =
+            (requested, code)
+        {
             db.put_has_no_room(sent, now);
         } else if stops_the_database(code) {
             db.stop(code);

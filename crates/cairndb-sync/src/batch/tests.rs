@@ -13,6 +13,7 @@ use super::{
     Batch, Content, Devices, Header, Link, MAX_SEALED_BATCH_BYTES, OwnChain, Packing, Received,
     Taken, Waiting, is_quarantined, take_in,
 };
+use crate::compression::Compression;
 use crate::device_list::{Cutoff, DeviceId, Hash, LastBatch};
 use crate::error::{Error, SendError};
 use crate::keys::EpochKeys;
@@ -615,4 +616,42 @@ fn a_device_whose_adds_are_all_void_is_not_bound() {
         ),
         Ok(Received::Waiting(Waiting::Device { device_id: c_id }))
     );
+}
+
+/// A batch is signed again only as it was: from other transactions, on another batch, or with
+/// another hash there is none (`spec/sync.md` section 7.5, "Made again"). It does not matter whether
+/// it was compressed then.
+#[test]
+fn a_batch_is_signed_again_only_as_it_was() {
+    let world = World::new();
+    let a = world.device('A');
+    let chain = OwnChain::new([9; 16]);
+    for (compress, writes) in [(true, 500), (false, 500), (true, 1)] {
+        let packing = Packing {
+            compress,
+            ..PACKING
+        };
+        let transactions: Vec<_> = (1..=writes)
+            .map(|write| transaction([9; 16], write, 1))
+            .collect();
+        let (first, next) = chain
+            .sign_next(SYNC_ID, transactions.clone(), packing, a, &world.random)
+            .unwrap();
+        let is_large = compress && writes > 1;
+        assert_eq!(first.compression() == Compression::LZ4, is_large);
+        let again = |chain: &OwnChain, transactions: Vec<Vec<u8>>, hash: &Hash| {
+            chain
+                .sign_again(SYNC_ID, transactions, hash, a, &world.random)
+                .unwrap()
+        };
+        let made = again(&chain, transactions.clone(), &next.hash).unwrap();
+        assert_eq!(made.signed_message(), first.signed_message());
+        assert_ne!(made.signature(), first.signature(), "signed anew");
+        assert_eq!(again(&chain, transactions.clone(), &[1; 32]), None);
+        assert_eq!(again(&next, transactions.clone(), &next.hash), None);
+        assert_eq!(again(&chain, Vec::new(), &next.hash), None);
+        let mut other = transactions;
+        *other[0].last_mut().unwrap() ^= 1;
+        assert_eq!(again(&chain, other, &next.hash), None);
+    }
 }

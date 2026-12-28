@@ -30,6 +30,8 @@ mod meta;
 mod missing_pages;
 mod moves;
 mod open;
+#[cfg(feature = "sync")]
+mod own_batches;
 mod path;
 mod probe;
 mod read;

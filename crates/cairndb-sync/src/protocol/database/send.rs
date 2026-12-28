@@ -167,6 +167,11 @@ impl DatabaseSync {
     /// and one changing its keys seals under the new id once the relay holds the entry that adds
     /// it (7.9).
     pub(super) fn may_seal(&self) -> bool {
+        self.may_seal_anything() && self.own_batches_acknowledged() && !self.waits_for_lost()
+    }
+
+    /// Whether a batch may be sealed now, a new one or one that the relay lost.
+    pub(super) fn may_seal_anything(&self) -> bool {
         self.session == Session::Open
             && self.list_fetched
             && !self.lifecycle.is_identity_session()
@@ -177,7 +182,6 @@ impl DatabaseSync {
             && !self.own_epoch_unstored()
             && !self.is_new_epoch_pending()
             && !self.lifecycle.rotation_outdated
-            && self.own_batches_acknowledged()
             && self.keys.current(&self.list).is_some()
     }
 
@@ -393,8 +397,10 @@ impl DatabaseSync {
         let mut batches = Vec::new();
         for batch in &self.unacked {
             // One above a cut-off counts nowhere (`settle_beyond_cutoffs`).
+            // One that follows a batch the relay lost is refused without it.
             if self.blocked.contains_key(&batch.device_id)
                 || self.refused_batches.holds_back(&batch.device_id)
+                || self.is_lost_own_id(&batch.device_id)
                 || self.beyond_own_cutoff(batch.device_id, batch.number)
             {
                 continue;
@@ -981,7 +987,7 @@ impl DatabaseSync {
 
     /// Whether a snapshot names an own batch of `device_id` at `number` or after it, with the hash
     /// this device signed: whoever signed the snapshot held it, and all before it.
-    fn is_shown_by_a_snapshot(&self, device_id: DeviceId, number: u64) -> bool {
+    pub(super) fn is_shown_by_a_snapshot(&self, device_id: DeviceId, number: u64) -> bool {
         self.known_frontiers().any(|frontier| {
             let named = frontier.get(&device_id).filter(|(n, _)| *n >= number);
             named.is_some_and(|(n, hash)| self.own_hash(device_id, *n) == Some(*hash))

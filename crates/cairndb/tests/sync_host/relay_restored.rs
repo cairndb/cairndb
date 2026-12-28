@@ -1,6 +1,6 @@
 //! A relay whose operator put back an older backup of its store (`spec/sync.md` section 7.5, "A
-//! relay that lost data"): the device list comes back by itself, and no device says that it is up
-//! to date while the relay takes none of its writes.
+//! relay that lost data"): the device list and each device's own batches come back by themselves,
+//! and no device says that it is up to date while the relay takes none of its writes.
 
 use super::snapshot_waits::{assert_up_to_date, current_header, delete_covered_and};
 use super::start_over::start_over;
@@ -25,6 +25,12 @@ fn some_devices(more: usize) -> World {
 /// The relay's store as it is now.
 fn backup(world: &World) -> MemoryStore {
     world.relay.store().inner.clone()
+}
+
+/// Device `at`, opened again, starts to sync.
+fn start(world: &mut World, at: usize) {
+    let clock = world.clock(at);
+    host!(world, at, |h, db| h.start(db, clock)).unwrap();
 }
 
 /// Device `at` removes device 2, or resets the database without it.
@@ -53,51 +59,79 @@ fn error(world: &World, at: usize) -> Option<&'static str> {
     world.devices[at].status().unwrap().error.map(|e| e.name)
 }
 
-/// Device `at` holds batches of its own that the relay lost, and says so, before it writes, after,
-/// and after a restart.
-fn assert_says_what_is_lost(world: &mut World, at: usize) {
-    for step in ["restored", "wrote", "restarted"] {
-        match step {
-            "wrote" => world.write(at, 2),
-            "restarted" => world.restart(at),
-            _ => {}
+/// The batches the relay holds, by device id: each one's number and epoch.
+fn at_the_relay(world: &World, at: usize) -> BTreeMap<DeviceId, Vec<(u64, u32)>> {
+    let sync_id = world.devices[at].host.as_ref().unwrap().sync_id().unwrap();
+    let store = &world.relay.store().inner;
+    let mut held: BTreeMap<DeviceId, Vec<(u64, u32)>> = BTreeMap::new();
+    for id in store.batch_heads(&sync_id).unwrap().into_keys() {
+        let batches = store.batches_from(&sync_id, &id, 1, (10_000, usize::MAX));
+        for batch in batches.unwrap() {
+            let header = cairndb_sync::batch::Header::read(&batch).unwrap();
+            held.entry(id)
+                .or_default()
+                .push((header.number, header.epoch));
         }
-        world.pass(200);
-        let status = world.devices[at].status().unwrap();
-        assert_eq!(status.state, State::Waiting, "{at} {step}: {status:?}");
-        assert_eq!(error(world, at), Some("relayLostData"), "{at} {step}");
-        assert_eq!(status.pending_up > 0, step != "restored", "{at} {step}");
     }
+    held
 }
 
-/// Both wrote after the backup. Whoever is online, each says that the relay lost its writes, and
-/// that the new ones do not go.
+/// A new device joins from what the relay has now, and then has what `devices` have.
+fn assert_a_new_device_joins(world: &mut World, devices: &[usize]) {
+    let new = world.add('N');
+    world.pair(devices[0], new, CodeKind::Scanned, false);
+    world.pass(100);
+    assert_up_to_date(world, &[devices, &[new]].concat());
+}
+
+/// Both wrote after the backup. Whoever is online brings its own writes back, and what it writes
+/// then follows. With both, a new device gets everything.
 #[test]
-fn a_device_says_that_the_relay_lost_its_writes() {
+fn lost_writes_come_back_when_their_writer_is_online() {
     for online in [vec![0], vec![1], vec![0, 1]] {
         let mut world = some_devices(1);
         world.write(1, 1);
         world.settle();
         let backup = backup(&world);
-        world.write(0, 3);
-        world.write(1, 1);
-        world.settle();
+        for _ in 0..4 {
+            world.write(0, 3);
+            world.write_long(1, KEYS[1]);
+            world.settle();
+        }
+        let before = at_the_relay(&world, 0);
         for at in [0, 1] {
-            if !online.contains(&at) {
-                world.lose_network(at);
-            }
+            world.lose_network(at);
         }
         world.restore_relay(backup);
-        for at in online {
-            assert_says_what_is_lost(&mut world, at);
+        for &at in &online {
+            world.regain_network(at);
+            world.write(at, 1);
+            world.restart(at);
         }
+        world.pass(100);
+        assert_up_to_date(&world, &online[..1]);
+        for &at in &online {
+            let lost = (online.len() == 1).then_some("relayLostData");
+            assert_eq!(error(&world, at), lost, "the other's are still missing");
+            let id = world.devices[at].db().device_id();
+            let mut numbers: Vec<_> = before[&id].iter().map(|(n, _)| *n).collect();
+            numbers.push(numbers.len() as u64 + 1);
+            let there = at_the_relay(&world, at);
+            assert!(there[&id].iter().map(|(n, _)| *n).eq(numbers), "{there:?}");
+        }
+        for at in [0, 1] {
+            world.regain_network(at);
+        }
+        world.pass(100);
+        assert_eq!(error(&world, 0), None);
+        assert_a_new_device_joins(&mut world, &[0, 1]);
     }
 }
 
 /// A store from before the current snapshot, from before the relay deleted what that covers, and
 /// from after.
 #[test]
-fn a_relay_put_back_around_a_snapshot_is_told_of() {
+fn lost_writes_come_back_around_a_snapshot() {
     for (before_snapshot, deleted) in [(true, false), (false, false), (false, true)] {
         let mut opts = options();
         opts.snapshot_transactions = 1;
@@ -122,16 +156,130 @@ fn a_relay_put_back_around_a_snapshot_is_told_of() {
             *world.pruned.borrow_mut() = None;
         }
         world.restore_relay(if before_snapshot { older } else { newer });
-        assert_says_what_is_lost(&mut world, a);
-        // B lost nothing of its own unless the store is from before it wrote, and goes on.
-        let own = if before_snapshot {
-            State::Waiting
-        } else {
-            State::UpToDate
-        };
-        assert_eq!(state(&world, b), own);
-        assert_eq!(error(&world, b), Some("relayLostData"));
+        world.write(a, 1);
+        world.pass(200);
+        assert_up_to_date(&world, &[a, b]);
+        assert_eq!((error(&world, a), error(&world, b)), (None, None));
+        assert_a_new_device_joins(&mut world, &[a, b]);
     }
+}
+
+/// The log no longer gives a batch as it was: that one and those after it stay away, also after a
+/// restart, and the device says so. Nothing new is sealed.
+#[test]
+fn a_batch_that_cannot_be_made_as_it_was_is_not_sent() {
+    let mut world = some_devices(1);
+    let backup = backup(&world);
+    for _ in 0..4 {
+        world.write(0, 1);
+        world.settle();
+    }
+    let id = world.devices[0].db().device_id();
+    let last = at_the_relay(&world, 0)[&id].len() as u64;
+    world.reopen(0, |dir| {
+        let conn = rusqlite::Connection::open(dir.join("db.cairn")).unwrap();
+        let changed = conn.execute(
+            "UPDATE cairn_batches SET hash = zeroblob(32) WHERE number = ?1
+             AND dev = (SELECT dev FROM cairn_devices WHERE id = ?2)",
+            rusqlite::params![last.cast_signed() - 1, id.as_slice()],
+        );
+        assert_eq!(changed.unwrap(), 1);
+    });
+    world.restore_relay(backup);
+    start(&mut world, 0);
+    world.write(0, 1);
+    for step in ["restored", "restarted"] {
+        world.pass(2 * 60 * 60);
+        assert_eq!(state(&world, 0), State::Waiting, "{step}");
+        assert_eq!(error(&world, 0), Some("relayLostData"), "{step}");
+        assert_eq!(world.devices[0].status().unwrap().pending_up, 1);
+        assert_eq!(at_the_relay(&world, 0)[&id].len() as u64, last - 2);
+        world.restart(0);
+    }
+}
+
+/// C was removed after the lost batches were made. They go again under the epoch after that, which
+/// C has no key of, and no number is claimed for them.
+#[test]
+fn lost_batches_go_again_under_the_current_epoch() {
+    let mut world = some_devices(2);
+    let backup = backup(&world);
+    world.write(0, 2);
+    world.settle();
+    drop_the_third(&mut world, 0, false);
+    world.settle();
+    let id = world.devices[0].db().device_id();
+    let before = at_the_relay(&world, 0)[&id].clone();
+    assert_eq!(before.last().unwrap().1, 1, "sealed before the removal");
+    let claimed = |world: &mut World| {
+        let db = world.devices[0].db();
+        (0..20).filter(|n| db.made_batch(&id, *n).unwrap()).count()
+    };
+    let claims = claimed(&mut world);
+    world.restore_relay(backup);
+    world.pass(100);
+    let there = at_the_relay(&world, 0)[&id].clone();
+    assert_eq!(there.len(), before.len());
+    assert_eq!(there.last().unwrap().1, 2, "{there:?}");
+    assert_eq!(claimed(&mut world), claims);
+    assert_up_to_date(&world, &[0, 1]);
+}
+
+/// Two copies of one machine, with the same keys, both bring the same batches back: the relay has
+/// the first ones, and answers `conflict` to the other copy, since each sealed them itself. They
+/// are the same signed batches, so neither makes new keys.
+#[test]
+fn two_copies_of_a_machine_bring_the_same_batches_back() {
+    let mut world = some_devices(1);
+    let backup = backup(&world);
+    for _ in 0..3 {
+        world.write(0, 1);
+        world.settle();
+    }
+    let copy = world.copy_machine(0, 'a');
+    let id = world.devices[0].db().device_id();
+    world.restore_relay(backup);
+    world.traffic.reset();
+    for at in [0, copy] {
+        start(&mut world, at);
+    }
+    world.pass(300);
+    let puts = |at: usize| {
+        let mut sent = world.traffic.of(at, Way::Up);
+        sent.any(|(name, _)| name == "putBatches")
+    };
+    assert!(puts(0) && puts(copy), "both sent them");
+    assert_up_to_date(&world, &[0, 1, copy]);
+    for at in [0, copy] {
+        let status = world.devices[at].status().unwrap();
+        // The other device's report names what the relay lacked for a while.
+        let is_of_the_loss = |notice: &Notice| matches!(notice, Notice::ForkSuspected { .. });
+        assert!(status.notices.iter().all(is_of_the_loss), "{status:?}");
+        assert_eq!(world.devices[at].db().device_id(), id);
+    }
+    world.write(0, 1);
+    world.pass(5);
+    assert_up_to_date(&world, &[0, 1]);
+}
+
+/// A relay that loses the same batches every minute for hours gets them less and less often.
+#[test]
+fn a_relay_that_loses_batches_again_and_again_does_not_get_them_without_pause() {
+    let mut world = some_devices(1);
+    let older = backup(&world);
+    world.write(0, 3);
+    world.settle();
+    world.lose_network(1);
+    world.traffic.reset();
+    let hours = 6;
+    for _ in 0..hours * 60 {
+        world.restore_relay(older.clone());
+        world.pass(60);
+    }
+    let sent = world.traffic.of(0, Way::Up);
+    let sent = sent.filter(|(name, _)| *name == "putBatches");
+    let messages: u64 = sent.map(|(_, count)| count.messages).sum();
+    assert!((3..=6 + hours).contains(&messages), "{messages}");
 }
 
 /// A removed C after the backup, by a removal or by a reset. Any device that was there brings that
@@ -276,12 +424,6 @@ fn a_relay_that_loses_the_list_again_and_again_does_not_get_it_without_pause() {
     world.regain_network(2);
     world.run_until(|world| state(world, 2) == State::Stopped);
     assert!(world.now - start < 30_000);
-}
-
-/// Device `at` starts syncing with the database it holds.
-fn start(world: &mut World, at: usize) {
-    let now = world.clock(at);
-    host!(world, at, |h, db| h.start(db, now)).unwrap();
 }
 
 /// Device `at` goes on from an older copy of its file, and makes new keys, offline. The entry
@@ -530,11 +672,9 @@ fn new_keys_do_not_wait_for_what_the_relay_lost_of_the_old_ones() {
     let older = backup(&world);
     world.write(0, 3);
     world.settle();
-    world.restore_relay(older);
-    world.pass(100);
-    assert_eq!(state(&world, 0), State::Waiting);
     let old = fingerprint(&world, 0);
     new_keys_offline(&mut world, 0);
+    world.restore_relay(older);
     world.regain_network(0);
     world.pass(200);
     world.write(0, 1);

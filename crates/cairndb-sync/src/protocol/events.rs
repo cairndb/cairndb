@@ -188,6 +188,15 @@ pub enum Event<'a> {
         /// the machine was copied.
         holds_all: bool,
     },
+    /// The answer to [`Action::ReadOwnBatches`].
+    OwnBatchesRead {
+        /// The database.
+        sync_id: SyncId,
+        /// The device id.
+        device_id: DeviceId,
+        /// The batches, from the number asked for on, with no hole.
+        batches: Vec<LoggedBatch>,
+    },
     /// The core writes under a device id this device's keys do not own: the database was
     /// copied or restored, or a cut-off set this device's own writes aside
     /// (`spec/sync.md` section 7.9). The machine asks for new keys, and seals and reports
@@ -313,6 +322,18 @@ pub enum Action {
         /// Its transactions. Those that the core holds as they are, up to the first that differs,
         /// are sent: they MUST NOT move with new keys.
         transactions: Vec<Vec<u8>>,
+    },
+    /// The relay lost batches that this device made (`spec/sync.md` section 7.5, "A relay that
+    /// lost data"): read them from the log, and give [`Event::OwnBatchesRead`].
+    ReadOwnBatches {
+        /// The database.
+        sync_id: SyncId,
+        /// The device id.
+        device_id: DeviceId,
+        /// The first and the last number asked for.
+        numbers: (u64, u64),
+        /// The most bytes of transactions to give at once, but one batch at least.
+        max_bytes: usize,
     },
     /// Quarantine these transactions (`spec/storage.md` section 5.7). One of them may come
     /// again in an [`Action::Apply`], once the batch after its own is accepted (6.6): the core
@@ -748,6 +769,17 @@ pub struct Unacknowledged {
     /// Whether the relay may hold it: what [`Action::RecordOwnBatch`] or, after it,
     /// [`Action::OwnBatchesSent`] said last. `true` where that is not known.
     pub sent: bool,
+}
+
+/// An own batch as the database still has it, for [`Event::OwnBatchesRead`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LoggedBatch {
+    /// Its number.
+    pub number: u64,
+    /// Its hash, the hash before it, and its first and last write, as the caller kept them.
+    pub link: Link,
+    /// The transactions of the log within its writes, in order, as canonical encodings.
+    pub transactions: Vec<Vec<u8>>,
 }
 
 /// The random source failed while [`Connection::handle`](super::Connection::handle) took an

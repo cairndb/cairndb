@@ -472,7 +472,7 @@ The **body** is `signature suite (u16) || previous (32) || signature (3,373) || 
 - The **batch key** is `derive(epoch's database key, "batch-key", sync id || epoch)`.
 - The sealed batch is `header || seal(batch key, associated data = header, plaintext)`: the header, then 72 bytes more than the padded plaintext.
 
-Passing a batch on keeps its sealed bytes ([sync.md section 7.5](sync.md#75-sending)). `M`, the hash and the signature do not depend on the seal, so a batch sealed again under a later suite, when a suite is retired ([ADR 0011](../decisions/0011-encryption.md) decision 3, rule 5), keeps them; only the header's epoch and suite and the seal change. A batch is never sealed again after a rotation.
+Passing a batch on keeps its sealed bytes ([sync.md section 7.5](sync.md#75-sending)). `M`, the hash and the signature do not depend on the seal, so a batch sealed again under a later suite, when a suite is retired ([ADR 0011](../decisions/0011-encryption.md) decision 3, rule 5), keeps them; only the header's epoch and suite and the seal change. A batch is not sealed again after a rotation, with one exception: its own device makes a batch that the relay lost again, with the same `M` and so the same hash, a new signature, and a seal under the current epoch ([sync.md section 7.5](sync.md#75-sending), "Made again").
 
 ### 9.4 Taking in a batch
 
