@@ -633,12 +633,22 @@ fn kill_runs(kills: u64, mode: Mode) {
         started_again = check_restart(&dir, other);
         run_number += 1;
     }
+    if writing == 0 {
+        // So may every kill before the child had opened: one more waits for that.
+        let newest = if mode == Mode::Plain { NEWEST } else { 1 };
+        let run = run_child(&dir, newest, random.next(), &Kill::AtLine("opened"), mode);
+        assert!(run.opened, "the last child never opened");
+        writing += 1;
+        commits += run.commits;
+        check(&dir, newest, run.last.as_deref(), None);
+        run_number += 1;
+    }
     eprintln!(
         "{run_number} kills: {before_open} before opening, {while_opening} while opening or moving, {writing} while writing; {commits} batches committed"
     );
-    // The kills land while the database writes, and in a long run also while it opens (and
-    // moves): few kills land there, so a short run may have none.
-    assert!(writing > 0 && (kills < 100 || while_opening > 0));
+    // In a long run some kills land while the database opens (and moves): few do, so a short run
+    // may have none.
+    assert!(kills < 100 || while_opening > 0);
     assert!(
         other.is_none() || started_again,
         "the child never started again from the snapshot"
