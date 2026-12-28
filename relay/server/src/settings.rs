@@ -125,6 +125,10 @@ pub struct Settings {
     /// an operator who has checked it, or whose relay was stopped that long, sets this once.
     /// False by default.
     pub accept_clock: bool,
+    /// How often a connection that is logged in is checked for its 90 seconds of silence, for a
+    /// server where each check costs; at most 10 minutes (4.2). 0 by default: it is closed as
+    /// soon as it was silent that long.
+    pub silence_check: u64,
 }
 
 impl Settings {
@@ -151,6 +155,7 @@ impl Settings {
             unfinished_blob_lifetime: 7 * DAY,
             deletion_batches: 10_000,
             accept_clock: false,
+            silence_check: 0,
         }
     }
 
@@ -166,7 +171,8 @@ impl Settings {
     pub fn check(&self) -> Result<(), InvalidSetting> {
         let spec = Self::new(&self.origin);
         let one = |field, value: u64, most: u64| (field, value, 1, most);
-        let ranges: [(&'static str, u64, u64, u64); 16] = [
+        let ranges: [(&'static str, u64, u64, u64); 17] = [
+            ("silence_check", self.silence_check, 0, 10 * MINUTE),
             (
                 "account_bytes",
                 self.account_bytes.unwrap_or(0),

@@ -109,6 +109,8 @@ pub(crate) struct Connection {
     pub(crate) asked: u64,
     pub(crate) last_push: Option<u64>,
     pub(crate) pending_push: BTreeSet<SyncId>,
+    /// When its silence is looked at next, once logged in ([`Settings::silence_check`]).
+    pub(crate) silence_check: u64,
     /// The time of its soonest entry in [`Relay::wake`]; `u64::MAX` for none.
     pub(crate) scheduled: u64,
 }
@@ -126,7 +128,13 @@ impl Connection {
             .then(|| self.last_push.map_or(0, |last| last + PUSH_INTERVAL));
         let expiry = self.tokens.iter().map(|(_, expires)| *expires).min();
         let login = (!self.logged_in()).then_some(self.asked + LOGIN_WAIT);
-        [push, expiry, login, Some(self.heard + SILENCE)]
+        let checked = if self.logged_in() {
+            self.silence_check
+        } else {
+            0
+        };
+        let silence = (self.heard + SILENCE).max(checked);
+        [push, expiry, login, Some(silence)]
             .into_iter()
             .flatten()
             .min()
@@ -232,6 +240,12 @@ impl<S: RelayStore, A: Access> Relay<S, A> {
             .is_some_and(Connection::logged_in)
     }
 
+    /// The settings it runs with.
+    #[must_use]
+    pub fn settings(&self) -> &Settings {
+        &self.settings
+    }
+
     /// The store.
     pub fn store(&self) -> &S {
         &self.store
@@ -269,6 +283,7 @@ impl<S: RelayStore, A: Access> Relay<S, A> {
                 asked: now,
                 last_push: None,
                 pending_push: BTreeSet::new(),
+                silence_check: 0,
                 scheduled: u64::MAX,
             },
         );
@@ -486,6 +501,10 @@ impl<S: RelayStore, A: Access> Relay<S, A> {
                 connection: id,
                 code: 1000,
             });
+        } else if let Some(c) = self.connections.get_mut(&id)
+            && c.silence_check <= now
+        {
+            c.silence_check = now + self.settings.silence_check;
         }
         out
     }

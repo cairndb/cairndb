@@ -124,3 +124,35 @@ fn bytes_that_are_no_connection_are_not_taken() {
     assert!(!world.relay.restore_connection(9, &other_form));
     assert!(world.relay.save_connection(9).is_none());
 }
+
+#[test]
+fn silence_is_checked_only_as_often_as_the_setting_says() {
+    let mut settings = Settings::new(ORIGIN);
+    settings.silence_check = 10 * MINUTE + 1;
+    assert!(settings.check().is_err(), "at most 10 minutes");
+    settings.silence_check = 10 * MINUTE;
+    settings.check().unwrap();
+
+    let mut world = World::new();
+    let saved = world.relay.save_connection(A).unwrap();
+    world.relay = Relay::new(settings, world.relay.store().clone());
+    assert!(world.relay.restore_connection(A, &saved));
+    world.relay.woke(world.now).unwrap();
+    // A pings every 25 seconds for 5 minutes. After the first check the next is 10 minutes on.
+    let start = world.now;
+    let mut ticks = 0;
+    while world.now < start + 5 * MINUTE {
+        world.now += 25_000;
+        assert!(!matches!(world.request(A, Body::Ping), Body::Error { .. }));
+        if world.relay.wakes_at().is_some_and(|at| at <= world.now) {
+            assert!(world.relay.tick(world.now).is_empty());
+            ticks += 1;
+        }
+    }
+    assert_eq!(ticks, 1);
+    // A goes silent: it is closed at that check, not later.
+    let due = world.relay.wakes_at().unwrap();
+    assert!(due <= start + 100_000 + 10 * MINUTE);
+    assert_eq!(world.relay.tick(due).len(), 1);
+    assert!(world.relay.save_connection(A).is_none());
+}
