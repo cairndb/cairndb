@@ -14,6 +14,7 @@ Repository scripts: checks now; release and code generation later.
 | `test-port.ts` | The port of each package's browser-test server: a free one the system gives, so that several checkouts can run the browser tests at once. To fix one, set its variable: `CAIRNDB_JS_TEST_PORT`, `CAIRNDB_REACT_TEST_PORT`, `CAIRNDB_TODO_TEST_PORT` or `CAIRNDB_README_TEST_PORT`. |
 | `bench-compare.sh` | Runs the benchmarks at two commits and prints each change: `scripts/bench-compare.sh main` compares the working tree with `main`. Not part of the checks ([`crates/cairndb/benches/README.md`](../crates/cairndb/benches/README.md)). |
 | `scale.sh` | Runs the scale test (`crates/cairndb/tests/scale.rs`): 1,000,000 records and 100,000 changes, then opening, queries, export, import and memory. Takes several minutes; not part of the checks ([`crates/cairndb/benches/README.md`](../crates/cairndb/benches/README.md)). |
+| `relay-load.sh` | Runs the relay's load test (`relay/server/program/tests/load`): the relay program with hundreds or thousands of devices connected over 127.0.0.1, and what it measured of memory, processor use, logins and writes. Each part takes under three minutes; not part of the checks. |
 
 ## The checks
 
