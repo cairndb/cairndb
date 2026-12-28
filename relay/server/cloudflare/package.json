@@ -1,12 +1,44 @@
 {
   "name": "@cairndb/relay-cloudflare",
-  "description": "CairnDB's relay on Cloudflare: builds the Worker and runs it on this computer for the tests.",
-  "private": true,
+  "version": "0.1.0-alpha.1",
+  "description": "CairnDB's sync relay as a Cloudflare Worker, with a command that sets it up.",
+  "license": "MIT OR Apache-2.0",
+  "homepage": "https://github.com/cairndb/cairndb#readme",
+  "bugs": "https://github.com/cairndb/cairndb/issues",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/cairndb/cairndb.git",
+    "directory": "relay/server/cloudflare"
+  },
+  "keywords": [
+    "cairndb",
+    "cloudflare-workers",
+    "local-first",
+    "relay",
+    "sync"
+  ],
   "type": "module",
+  "bin": {
+    "cairndb-relay-cloudflare": "setup/cli.js"
+  },
+  "files": [
+    "setup",
+    "worker",
+    "LICENSE-APACHE",
+    "LICENSE-MIT",
+    "THIRD-PARTY-NOTICES.txt"
+  ],
+  "engines": {
+    "node": ">=22.18.0"
+  },
+  "publishConfig": {
+    "access": "public"
+  },
   "scripts": {
     "build:worker": "node scripts/build.ts",
     "test:worker": "node scripts/test.ts",
-    "typecheck": "tsc -p tsconfig.json"
+    "typecheck": "tsc -p tsconfig.json",
+    "prepack": "node scripts/build.ts --require && node ../../../scripts/prepack.ts"
   },
   "devDependencies": {
     "miniflare": "4.20260730.0"

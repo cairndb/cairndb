@@ -78,7 +78,7 @@ async function run(what: string, command: string, args: string[]): Promise<void>
 // Its sleep test mostly waits, so the others run meanwhile, one after the other.
 const own = run("the Worker's own tests", process.execPath, [
   "--test",
-  ...["blobs", "memory", "worker"].map((name) =>
+  ...["blobs", "memory", "setup", "worker"].map((name) =>
     fileURLToPath(new URL(`../test/${name}.test.ts`, import.meta.url)),
   ),
 ]);

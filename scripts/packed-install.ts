@@ -11,6 +11,9 @@
  * 3. The project type-checks the quickstart and the React example (strict, the packages' own
  *    `.d.ts` files checked too) with `nodenext` and with `bundler` module resolution, then runs
  *    the quickstart in Node and checks what it prints, as `examples/readme` does.
+ * 4. `@cairndb/relay-cloudflare`, packed too, makes a relay's folder with its command, and
+ *    `wrangler` bundles the Worker there without deploying it. It needs `worker/pkg/`
+ *    (`relay/server/cloudflare/scripts/build.ts`).
  *
  * The project is removed at the end unless `KEEP_PACKED_INSTALL` is set. `scripts/check.sh` runs
  * this only when `PACKED_INSTALL` is set, because it needs the network.
@@ -63,7 +66,7 @@ try {
   // 1. The tarballs, as `npm publish` would upload them.
   const packs = join(project, "packs");
   mkdirSync(packs);
-  for (const pkg of ["bindings/js", "integrations/react"]) {
+  for (const pkg of ["bindings/js", "integrations/react", "relay/server/cloudflare"]) {
     run("npm", ["pack", "--pack-destination", packs], join(root, pkg));
   }
   const tarballs = readdirSync(packs).filter((name) => name.endsWith(".tgz"));
@@ -153,6 +156,28 @@ try {
     if (!printed.includes(line)) throw new Error(`the quickstart did not print \`${line}\``);
   }
   console.log("the packed packages install, type-check and run the README quickstart");
+
+  // 4. A relay's folder made by the packed command, bundled as a deploy would, and not deployed.
+  const relay = "@cairndb/relay-cloudflare";
+  const packed = join(project, tarball("cairndb-relay-cloudflare-").slice("file:".length));
+  const command = ["exec", "--yes", `--package=${packed}`, "--", "cairndb-relay-cloudflare"];
+  run("npm", [...command, "setup", "shop-relay", "--no-deploy"], project);
+  const folder = join(project, "shop-relay");
+  const manifest = join(folder, "package.json");
+  const made = JSON.parse(readFileSync(manifest, "utf8"));
+  if (!made.dependencies[relay]) throw new Error(`the relay's folder does not ask for ${relay}`);
+  made.dependencies[relay] = `file:${packed}`;
+  writeFileSync(manifest, JSON.stringify(made));
+  run(
+    "npm",
+    ["install", "--ignore-scripts", "--no-audit", "--no-fund", "--prefer-offline"],
+    folder,
+  );
+  // Settings of another Worker in a folder above must not win over the relay's.
+  writeFileSync(join(project, "wrangler.json"), JSON.stringify({ name: "other", main: "no.js" }));
+  const bundled = run("npm", ["run", "deploy", "--", "--dry-run"], folder);
+  if (!/env\.RELAY/.test(bundled)) throw new Error(`no relay in the Worker:\n${bundled}`);
+  console.log("the packed relay sets up a folder that wrangler bundles");
 } catch (error) {
   console.error(error instanceof Error ? error.message : error);
   process.exitCode = 1;
