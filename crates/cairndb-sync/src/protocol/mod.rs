@@ -41,8 +41,8 @@ pub use codes::{ErrorCode, Handling};
 pub use connection::{Connection, ConnectionState, SessionToken};
 pub use database::{AdmissionValue, DatabaseSync, Joining, LeftId, NewDatabase, Stored};
 pub use events::{
-    Action, ContentKey, Event, Failed, NewKeysReason, NotLoaded, QuarantineReason, SealingHeld,
-    Unacknowledged,
+    Action, ContentKey, Event, Failed, LoggedBatch, NewKeysReason, NotLoaded, QuarantineReason,
+    SealingHeld, Unacknowledged,
 };
 pub use login::{check_login, login, login_fields};
 pub use message::{

@@ -1,6 +1,6 @@
 //! Devices that write, go offline, restart, crash, are removed, leave, are added and are kept or
 //! left out by resets, in a random order, with clocks that jump, a relay that deletes what a
-//! snapshot covers, in some runs a thief at one of them, and in others backups put back: they end with the same records and
+//! snapshot covers, in some runs a thief at one of them, and in others backups of a device or of the relay put back: they end with the same records and
 //! nothing waiting (`spec/sync.md` sections 6.3, 6.5, 7.5, 7.7, 7.8 and 8.4). At every step,
 //! what each of them holds loads into an empty database as a snapshot (`spec/storage.md` section 5.9).
 
@@ -596,6 +596,41 @@ fn go_back_to_a_backup(
     world.pass(1 + random.below(120));
 }
 
+/// The relay's operator puts back a backup of its store, from before some devices wrote. Those
+/// devices bring their writes back while they stay online. Only when nothing else is on its way:
+/// what a device that is gone since wrote cannot come back.
+fn put_the_relay_back(world: &mut World, relay: &mut RelayList, random: &mut Random) {
+    let current: Vec<usize> = (0..world.devices.len())
+        .filter(|&at| relay.is_current(world, at))
+        .collect();
+    let is_settled = |&at: &usize| {
+        let status = world.devices[at].status().unwrap();
+        !world.devices[at].offline
+            && status.state == State::UpToDate
+            && status.pending_up == 0
+            && status.change.is_none()
+    };
+    if !current.iter().all(is_settled) {
+        return;
+    }
+    let backup = world.relay.store().inner.clone();
+    for _ in 0..=random.below(5) {
+        world.write(pick(random, &current), 1 + random.below(3) as usize);
+        world.pass(random.below(90));
+    }
+    println!("the relay is put back");
+    world.restore_relay(backup);
+    // It is another list from here on.
+    let removes = relay.removes;
+    *relay = RelayList::new(world);
+    relay.removes = removes;
+    relay.look(world);
+    if random.below(2) == 0 {
+        world.write(pick(random, &current), 1);
+    }
+    world.pass(300);
+}
+
 /// The person brings back with the words what a thief cut off (7.8), keeping every device they
 /// have. Tried again while a change of the device's is on its way, or it is still joining.
 fn undo(world: &mut World, relay: &RelayList, joined: &[usize]) {
@@ -706,6 +741,8 @@ fn random_devices(seed: u64, met: &mut Met) {
     // In another fourth, devices go back to backups, drawn apart so that the other runs stay
     // the ones they were.
     let mut backups = (seed % 4 == 1).then_some(Random(!seed));
+    // In the last fourth, the relay is put back to one.
+    let mut relay_backups = (seed % 4 == 2).then_some(Random(!seed));
     let mut checked = BTreeMap::new();
     for step in 0..STEPS {
         met.look(&mut world);
@@ -742,6 +779,15 @@ fn random_devices(seed: u64, met: &mut Met) {
         {
             let at = pick(random, &current);
             go_back_to_a_backup(&mut world, &relay, at, random, met);
+            met.look(&mut world);
+            relay.look(&world);
+            current = relay.current(&world, &joined);
+        }
+        if let Some(random) = &mut relay_backups
+            && world.crash.is_none()
+            && random.below(8) == 0
+        {
+            put_the_relay_back(&mut world, &mut relay, random);
             met.look(&mut world);
             relay.look(&world);
             current = relay.current(&world, &joined);

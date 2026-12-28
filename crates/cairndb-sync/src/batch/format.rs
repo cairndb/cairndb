@@ -137,18 +137,42 @@ impl Batch {
         random: &R,
     ) -> Result<Self, R::Error> {
         assert!(number >= 1, "batches are numbered from 1");
-        let mut batch = Self {
+        Self::unsigned(sync_id, device_id, number, previous, content).signed(keys, random)
+    }
+
+    /// The batch before [`Batch::signed`]: it has its hash already.
+    pub(super) fn unsigned(
+        sync_id: SyncId,
+        device_id: DeviceId,
+        number: u64,
+        previous: Hash,
+        content: Content,
+    ) -> Self {
+        Self {
             sync_id,
             device_id,
             number,
             previous,
             content,
             signature: Vec::new(),
-        };
-        batch.signature = keys
-            .sign(SignatureLabel::Batch, &batch.signed_fields(), random)?
+        }
+    }
+
+    /// This batch with a signature of `keys`.
+    pub(super) fn signed<R: RandomSource + ?Sized>(
+        mut self,
+        keys: &PrivateKeys,
+        random: &R,
+    ) -> Result<Self, R::Error> {
+        self.signature = keys
+            .sign(SignatureLabel::Batch, &self.signed_fields(), random)?
             .to_vec();
-        Ok(batch)
+        Ok(self)
+    }
+
+    /// Its content, taken out.
+    pub(super) fn into_content(self) -> Content {
+        self.content
     }
 
     /// The database's sync id.
@@ -223,8 +247,8 @@ impl Batch {
     /// `padding_minimum` is the app's `paddingMinimum` (encryption.md section 11), already
     /// checked. The seal's nonce comes from `random`.
     ///
-    /// The sealed bytes are made once, before the batch is first sent, and sent unchanged every
-    /// time after (`spec/sync.md` section 7.5).
+    /// The sealed bytes are made before the batch is first sent, and sent unchanged every time
+    /// after (`spec/sync.md` section 7.5). Only for a relay that lost the batch are they made anew.
     ///
     /// # Errors
     ///

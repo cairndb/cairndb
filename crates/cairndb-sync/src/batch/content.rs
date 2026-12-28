@@ -46,6 +46,17 @@ pub(super) struct Payload {
     pub(super) bytes: Vec<u8>,
 }
 
+/// The content (9.1): each of the `transactions` after its length.
+fn lay_out(transactions: &[Vec<u8>]) -> Vec<u8> {
+    let length = transactions.iter().map(|t| 4 + t.len()).sum();
+    let mut content = Vec::with_capacity(length);
+    for transaction in transactions {
+        content.extend_from_slice(&count(transaction.len()).to_be_bytes());
+        content.extend_from_slice(transaction);
+    }
+    content
+}
+
 impl Content {
     /// Packs `transactions`, in their canonical encodings.
     ///
@@ -71,11 +82,7 @@ impl Content {
             length <= MAX_CONTENT_BYTES,
             "a batch's content is at most 5 MiB"
         );
-        let mut content = Vec::with_capacity(length);
-        for transaction in &transactions {
-            content.extend_from_slice(&count(transaction.len()).to_be_bytes());
-            content.extend_from_slice(transaction);
-        }
+        let content = lay_out(&transactions);
         let padded = |payload: &[u8]| {
             let body = u64::from(count(BODY_START + payload.len()));
             padded_length(4 + body, packing.padding_minimum)
@@ -96,6 +103,28 @@ impl Content {
                 bytes,
             },
         }
+    }
+
+    /// The `transactions` as a payload that is not compressed: one of the two forms in which
+    /// [`Content::pack`] gives them, whatever the options were. The other is
+    /// [`Content::compressed`]. Within the bounds of [`Content::pack`].
+    pub(super) fn plain(transactions: Vec<Vec<u8>>) -> Self {
+        let bytes = lay_out(&transactions);
+        Self {
+            transactions,
+            payload: Payload {
+                compression: Compression::PLAIN,
+                content_length: count(bytes.len()),
+                bytes,
+            },
+        }
+    }
+
+    /// This plain content, compressed.
+    pub(super) fn compressed(mut self) -> Self {
+        self.payload.compression = Compression::LZ4;
+        self.payload.bytes = compress_block(&self.payload.bytes);
+        self
     }
 
     /// Reads the transactions of a payload whose signature was checked (9.4 step 5).

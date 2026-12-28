@@ -68,6 +68,10 @@ impl DatabaseSync {
             .refused_batches
             .ids
             .is_disjoint(&self.waiting_own_ids())
+            || self
+                .again
+                .device_id()
+                .is_some_and(|id| self.refused_batches.contains(&id))
     }
 
     /// When the batches refused go again; none while no batch waits for that.

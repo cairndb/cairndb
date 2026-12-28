@@ -373,3 +373,13 @@ Section 9 lists "Devices keep the recovery root" as an option, and decision 4.1 
 - Deflate. It saves more (an import of our generated test records: 0.8 to 1.0 MB, against 1.2 MB), but compressing and decompressing take three times as much code in the WebAssembly file, and its decoder builds tables from the input.
 - Keeping the signature over the transactions' digests, and checking it after decompressing. A stranger's bytes would then reach the decoder.
 - Compressing the WebSocket messages. They are encrypted, so nothing is left to compress.
+
+### 2026-12-28: a device makes its own lost batches again
+
+- **Status of this amendment:** accepted 2026-12-28. It adds one exception to 1.2 and to "the signature covers the bytes that travel" above. No format changes.
+
+**Why.** An operator can put back an older backup of the relay's store. The relay then lacks batches that it had acknowledged, and devices no longer have their sealed bytes. Without them the relay takes nothing more from their device, for good.
+
+**What.** The device that made a batch packs its transactions from the log again. If the signed message has exactly the hash that it kept, it signs the message again and seals it under the current epoch ([sync.md section 7.5](../spec/sync.md#75-sending), "Made again"). If not, as with another version of the compressor, the batch stays away. So there is still only one signed message per number. A removed device has no key of the current epoch, so it gains nothing.
+
+**Considered:** keeping every batch's sealed bytes, which about doubles the storage; and keeping every batch's signature, about 3.4 KB each, with which a device could also bring back other devices' batches. The second needs a new stored format and may come later.

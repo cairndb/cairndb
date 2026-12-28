@@ -9,6 +9,7 @@
 //!   7.6).
 //! - `send`: the device's own transactions, gathered, sealed and sent (7.5).
 //! - `report`: this device's reports and the other devices' (8.1).
+//! - `batches_again`: own batches that the relay lost, made again from the log (7.5).
 //! - `change`: removing devices, leaving and a reset, from the app's request until the relay
 //!   has it (7.7, 7.8);
 //! - `lifecycle`: their entries, new keys and rotations (6.5, 7.7 to
@@ -26,6 +27,7 @@
 //! - `unreadable`: batches that fail their checks while this device joins (7.3).
 
 mod admission;
+mod batches_again;
 mod change;
 mod lacking_entries;
 mod left_ids;
@@ -72,6 +74,7 @@ use crate::keys::EpochKeys;
 
 pub use admission::AdmissionValue;
 use admission::{Admission, AskPace};
+use batches_again::BatchesAgain;
 use change::Change;
 use lacking_entries::LackingEntries;
 pub use left_ids::LeftId;
@@ -231,6 +234,10 @@ pub(crate) enum Requested {
     Put(Vec<(DeviceId, u64)>),
     /// The relay's bytes under an own batch's number, after `conflict` (7.5).
     Conflict(DeviceId, u64),
+    /// `putBatches` with own batches that the relay lost (7.5).
+    PutAgain(Vec<(DeviceId, u64)>),
+    /// The relay's bytes under the number of an own batch that it had before.
+    LookAgain(DeviceId, u64),
     /// `fetchReports`.
     Reports,
     /// `putReport`.
@@ -384,6 +391,7 @@ pub struct DatabaseSync {
     parents_asked: u32,
     losses: RelayLosses,
     lacking: LackingEntries,
+    again: BatchesAgain,
     /// The cut-offs whose batch was found held under another hash, already reported (6.6).
     splits_noticed: BTreeSet<(DeviceId, u64)>,
     create: Option<Body>,
@@ -796,6 +804,7 @@ impl DatabaseSync {
             parents_asked: 0,
             losses: RelayLosses::default(),
             lacking: LackingEntries::default(),
+            again: BatchesAgain::default(),
             splits_noticed: BTreeSet::new(),
             create: None,
             admission: Admission::default(),
@@ -939,6 +948,7 @@ impl DatabaseSync {
         self.report_lost();
         self.snapshot_connection_closed();
         self.batches_lost();
+        self.again_connection_closed();
         self.change.connection_closed();
     }
 
@@ -987,7 +997,7 @@ impl DatabaseSync {
     /// batches and reports only the asking waits; any other refusal holds every request back.
     pub(crate) fn refused(&mut self, requested: &Requested, code: ErrorCode, until: u64) {
         match requested {
-            Requested::Batches | Requested::Conflict(..) => {
+            Requested::Batches | Requested::Conflict(..) | Requested::LookAgain(..) => {
                 if code == ErrorCode::RateLimited {
                     self.transfers.fetch.slower();
                 }
@@ -998,6 +1008,10 @@ impl DatabaseSync {
                         self.conflicts.remove(&(*id, *number));
                         self.blocked.remove(id);
                     }
+                }
+                if matches!(requested, Requested::LookAgain(..)) {
+                    // Deleted meanwhile, or refused: another try finds out.
+                    self.give_up_pass();
                 }
                 self.transfers.fetch_after = self.transfers.fetch_after.max(until);
             }
@@ -1021,12 +1035,12 @@ impl DatabaseSync {
     /// The connection closed with `requested` in flight: batches go in smaller parts.
     pub(crate) fn cut_off(&mut self, requested: &Requested) {
         match requested {
-            Requested::Batches => self.transfers.fetch.slower(),
+            Requested::Batches | Requested::LookAgain(..) => self.transfers.fetch.slower(),
             Requested::Conflict(id, _) => {
                 self.transfers.fetch.slower();
                 self.look_failed(id);
             }
-            Requested::Put(_) => self.transfers.put.slower(),
+            Requested::Put(_) | Requested::PutAgain(_) => self.transfers.put.slower(),
             _ => {}
         }
     }
@@ -1035,8 +1049,10 @@ impl DatabaseSync {
     /// the time they have: batches may go in larger parts.
     pub(crate) fn moved_quickly(&mut self, requested: &Requested, sent: u64, received: u64) {
         match requested {
-            Requested::Batches | Requested::Conflict(..) => self.transfers.fetch.faster(received),
-            Requested::Put(_) => self.transfers.put.faster(sent),
+            Requested::Batches | Requested::Conflict(..) | Requested::LookAgain(..) => {
+                self.transfers.fetch.faster(received);
+            }
+            Requested::Put(_) | Requested::PutAgain(_) => self.transfers.put.faster(sent),
             _ => {}
         }
     }
@@ -1241,6 +1257,7 @@ impl DatabaseSync {
         self.ask_for_room();
         self.snapshot_sync_now();
         self.losses.sync_now();
+        self.again.sync_now();
         self.ask_for_heads();
     }
 
@@ -1671,12 +1688,8 @@ impl DatabaseSync {
             self.reports_asked();
             return Some((Body::FetchReports { sync_id }, Requested::Reports));
         }
-        // Kept until its reply is judged, so a lost reply asks again.
-        if may_fetch && let Some(&(device_id, number)) = self.conflicts.first() {
-            return Some(self.conflict_request(device_id, number));
-        }
-        if may_fetch && let Some((device_id, number)) = self.next_look() {
-            return Some(self.conflict_request(device_id, number));
+        if may_fetch && let Some(request) = self.look_request() {
+            return Some(request);
         }
         // Before newer batches: it says only what the relay has, and a device that writes without
         // pause always has one to send (8.1).
@@ -1686,11 +1699,25 @@ impl DatabaseSync {
         if now >= self.put_after {
             self.put_after = 0;
             self.blocked.retain(|_, until| *until > now);
-            if let Some(request) = self.put_request() {
+            if let Some(request) = self.put_again_request().or_else(|| self.put_request()) {
                 return Some(request);
             }
         }
         self.put_snapshot_request()
+    }
+
+    /// The next request for the relay's bytes under an own batch's number, if any is wanted.
+    fn look_request(&mut self) -> Option<(Body, Requested)> {
+        // Kept until its reply is judged, so a lost reply asks again.
+        if let Some(&(device_id, number)) = self.conflicts.first() {
+            return Some(self.conflict_request(device_id, number));
+        }
+        if let Some((device_id, number)) = self.next_look_again() {
+            let (body, _) = self.conflict_request(device_id, number);
+            return Some((body, Requested::LookAgain(device_id, number)));
+        }
+        let (device_id, number) = self.next_look()?;
+        Some(self.conflict_request(device_id, number))
     }
 
     /// Whether nothing of an exchange is due: nothing to ask for, fetch, judge or send but a
@@ -1730,6 +1757,7 @@ impl DatabaseSync {
         self.make_change(now, random, out)?;
         self.add_itself(now, random, out)?;
         self.rotate_if_needed(now, random, out)?;
+        self.bring_batches_back(now, random, out)?;
         self.seal(now, random, out)?;
         if self.session == Session::Open {
             self.make_reports_and_grants(now, random, out)?;
@@ -1842,8 +1870,8 @@ impl DatabaseSync {
         // connection's own retry wakes the caller first, and the login waits for the hold.
         let hold =
             (connected && self.hold > 0 && self.session != Session::Stopped).then_some(self.hold);
-        let put =
-            (open && self.put_after > 0 && !self.unacked.is_empty()).then_some(self.put_after);
+        let puts = !self.unacked.is_empty() || self.again.is_under_way();
+        let put = (open && self.put_after > 0 && puts).then_some(self.put_after);
         let append = (open && self.append_after > 0).then_some(self.append_after);
         let fetch = (open && self.transfers.fetch_after > 0).then_some(self.transfers.fetch_after);
         let blocked = self
@@ -1874,6 +1902,7 @@ impl DatabaseSync {
             snapshot,
             self.compare_wakes_at().filter(|_| open),
             self.losses.wakes_at().filter(|_| open),
+            self.again_wakes_at().filter(|_| open),
         ]
         .into_iter()
         .flatten()
@@ -1904,7 +1933,7 @@ impl DatabaseSync {
             // The relay refused own batches for now, or can take none, or lets a removed device in.
             Session::Open
                 if !self.unacked.is_empty()
-                    || self.relay_lost_own_batches()
+                    || self.waits_for_lost()
                     || self.lost_entries_error().is_some() =>
             {
                 State::Waiting

@@ -323,3 +323,9 @@ The rules of 5.4 for sets with untrusted removals stay. A relay that does not ch
 - A first snapshot with the old content. The ids would stay as they are, but a new database would then depend on a snapshot from its first moment, and the log's ids would link it to the old one.
 - Keeping the old ids. A backup or another device's file could still write under them.
 - Keeping the old words. They are lost or stolen in most cases, and one identity would then have two databases with the same records.
+
+### 2026-12-28: a relay that lost data gets it again
+
+- **Status of this amendment:** accepted 2026-12-28. It adds one exception to decision 4, "A batch is sealed once and always sent as the same bytes".
+
+A relay whose operator put back an older backup gets the device list's entries from any device that holds them, and lost batches from the device that made them, as the same signed message under a new seal ([ADR 0011](0011-encryption.md), amendment of the same day). It gets them after growing waits, so a relay that says again and again that it lost them causes no endless traffic.

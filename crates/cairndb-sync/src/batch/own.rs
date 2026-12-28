@@ -56,22 +56,7 @@ impl OwnChain {
         random: &R,
     ) -> Result<(Batch, Self), SendError<R::Error>> {
         let invalid = || SendError::Refused(Error::InvalidValue);
-        if transactions.is_empty()
-            || transactions.iter().map(Vec::len).sum::<usize>() > MAX_TRANSACTION_BYTES
-        {
-            return Err(invalid());
-        }
-        let mut last_write = self.last_write;
-        for transaction in &transactions {
-            if transaction.len() < MIN_TRANSACTION_BYTES {
-                return Err(invalid());
-            }
-            let span = span(transaction).ok_or_else(invalid)?;
-            if span.device_id != self.device_id || Some(span.first) != last_write.checked_add(1) {
-                return Err(invalid());
-            }
-            last_write = span.last;
-        }
+        let last_write = self.last_write_with(&transactions).ok_or_else(invalid)?;
         let number = self.number.checked_add(1).ok_or_else(invalid)?;
         let batch = Batch::sign(
             sync_id,
@@ -90,5 +75,61 @@ impl OwnChain {
             last_write,
         };
         Ok((batch, next))
+    }
+
+    /// Makes the next batch of the chain, whose `hash` is known, once more from its
+    /// `transactions`, for a relay that lost it (`spec/sync.md` section 7.5, "A relay that lost
+    /// data"): the same signed message, with a new signature of the device's `keys`. `None` when
+    /// they do not give a batch with that hash: another one MUST NOT be signed under its number.
+    ///
+    /// # Errors
+    ///
+    /// When `random` has no random bytes to give; its error is returned unchanged.
+    pub fn sign_again<R: RandomSource + ?Sized>(
+        &self,
+        sync_id: SyncId,
+        transactions: Vec<Vec<u8>>,
+        hash: &Hash,
+        keys: &PrivateKeys,
+        random: &R,
+    ) -> Result<Option<Batch>, R::Error> {
+        let Some(number) = self.number.checked_add(1) else {
+            return Ok(None);
+        };
+        if self.last_write_with(&transactions).is_none() {
+            return Ok(None);
+        }
+        let unsigned =
+            |content| Batch::unsigned(sync_id, self.device_id, number, self.hash, content);
+        let mut batch = unsigned(Content::plain(transactions));
+        if batch.hash() != *hash {
+            batch = unsigned(batch.into_content().compressed());
+        }
+        if batch.hash() != *hash {
+            return Ok(None);
+        }
+        batch.signed(keys, random).map(Some)
+    }
+
+    /// The last write of `transactions` if they can be the chain's next batch: one or more made
+    /// under its id, consecutive, the first just after its last write, at most 4 MiB together.
+    fn last_write_with(&self, transactions: &[Vec<u8>]) -> Option<u64> {
+        if transactions.is_empty()
+            || transactions.iter().map(Vec::len).sum::<usize>() > MAX_TRANSACTION_BYTES
+        {
+            return None;
+        }
+        let mut last_write = self.last_write;
+        for transaction in transactions {
+            if transaction.len() < MIN_TRANSACTION_BYTES {
+                return None;
+            }
+            let span = span(transaction)?;
+            if span.device_id != self.device_id || Some(span.first) != last_write.checked_add(1) {
+                return None;
+            }
+            last_write = span.last;
+        }
+        Some(last_write)
     }
 }
