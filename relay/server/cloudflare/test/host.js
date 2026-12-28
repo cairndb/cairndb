@@ -22,6 +22,8 @@ if (process.argv[2] === "health") {
   process.exit(well ? 0 : 1);
 }
 
+// Variables of the Worker that are no texts, and one started without a bucket.
+const given = JSON.parse(env.CAIRNDB_TEST_VARIABLES ?? "{}");
 const relay = Object.fromEntries(
   Object.entries(env).filter(([name]) => /^CAIRNDB_(RELAY_|TEST_LOG$)/.test(name)),
 );
@@ -49,13 +51,15 @@ const server = new Miniflare({
     file("ESModule", "accounts.js"),
     file("ESModule", "blobs.js"),
     file("ESModule", "http.js"),
+    file("ESModule", "memory.js"),
+    file("ESModule", "moves.js"),
     file("ESModule", "pkg/cairndb_relay_cloudflare.js"),
     file("CompiledWasm", "pkg/cairndb_relay_cloudflare_bg.wasm"),
   ],
   compatibilityDate: "2026-08-01",
   durableObjects: { RELAY: { className: "Relay", useSQLite: true } },
-  r2Buckets: ["CONTENT"],
-  bindings: relay,
+  r2Buckets: env.CAIRNDB_TEST_NO_BUCKET ? [] : ["CONTENT"],
+  bindings: { ...relay, ...given },
   durableObjectsPersist: join(folder, "objects"),
   r2Persist: join(folder, "files"),
 });

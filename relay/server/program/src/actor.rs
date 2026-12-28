@@ -10,6 +10,7 @@ use std::sync::mpsc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use cairndb_crypto::OsRandom;
+use cairndb_relay::web::request_id;
 use cairndb_relay::{
     Access, Account, BlobBytes, BlobMove, BlobUpload, ConnectionId, Deleted, Output, Relay,
     RelayStore,
@@ -564,34 +565,6 @@ fn counted(
     };
     let refusal = Message::new(request_id(&message), refusal).encode();
     (refusal, None, true)
-}
-
-/// The request id of a message the relay encoded, read without decoding the rest: the CBOR
-/// array `[type, requestId, ...]`.
-fn request_id(message: &[u8]) -> u32 {
-    // A CBOR head: its argument, and the bytes it takes.
-    let head = |at: usize| -> Option<(u64, usize)> {
-        let info = message.get(at)? & 0x1f;
-        let size = match info {
-            0..=23 => return Some((u64::from(info), 1)),
-            24 => 1,
-            25 => 2,
-            26 => 4,
-            27 => 8,
-            _ => return None,
-        };
-        let bytes = message.get(at + 1..at + 1 + size)?;
-        let value = bytes.iter().fold(0, |n, b| (n << 8) | u64::from(*b));
-        Some((value, 1 + size))
-    };
-    let read = || {
-        let (_, array) = head(0)?;
-        let (_, kind) = head(array)?;
-        let (id, _) = head(array + kind)?;
-        u32::try_from(id).ok()
-    };
-    // Every message the relay sends is its own encoding, so this does not fail.
-    read().unwrap_or(0)
 }
 
 /// Milliseconds since the Unix epoch.

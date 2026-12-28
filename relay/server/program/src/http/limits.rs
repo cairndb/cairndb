@@ -10,6 +10,8 @@ use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
 use cairndb_relay::address_key;
+pub(super) use cairndb_relay::web::TRANSFERS_PER_TOKEN;
+use cairndb_relay::web::{REQUEST_BURST, REQUESTS_PER_SECOND};
 use cairndb_sync::protocol::ErrorCode;
 
 use crate::network::address_block;
@@ -17,16 +19,8 @@ use crate::network::address_block;
 /// How long a client whose address holds all its connections waits to try again, when it can
 /// be told (a WebSocket through a proxy).
 pub(super) const ADDRESS_FULL_WAIT: u64 = 60_000;
-/// Blob uploads and downloads one session token may have in flight at once: each may hold
-/// 4 MiB of the memory for transfers, an upload's part for about 10 seconds, a download until
-/// it is written, which may take a few minutes when the client is slow.
-pub(super) const TRANSFERS_PER_TOKEN: usize = 2;
 /// How long a client with as many transfers in flight as it may waits to try another.
 pub(super) const TRANSFERS_FULL_WAIT: u64 = 1_000;
-/// Requests one address may make a second, on average.
-const REQUESTS_PER_SECOND: u64 = 20;
-/// Requests one address may make at once after a quiet time.
-const REQUEST_BURST: u64 = 200;
 /// How often the counts of quiet addresses are forgotten.
 const PRUNE_EVERY: Duration = Duration::from_secs(10);
 /// A thousandth of a request: a bucket's unit.

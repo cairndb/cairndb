@@ -7,6 +7,9 @@
     { "name": "the relay's database on Cloudflare", "crates": ["cairndb-durable-sqlite"] },
     { "name": "bindings and the relay's server", "crates": ["cairndb-wasm", "cairndb-relay"] },
     { "name": "the relay's store", "crates": ["cairndb-relay-sqlite"] },
-    { "name": "the relay's programs", "crates": ["cairndb-relay-server", "cairndb-relay-cloudflare"] }
+    {
+      "name": "the relay's programs",
+      "crates": ["cairndb-relay-server", "cairndb-relay-cloudflare"]
+    }
   ]
 }

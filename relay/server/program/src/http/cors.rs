@@ -12,16 +12,7 @@
 
 use axum::http::{HeaderMap, HeaderValue, Method, StatusCode, header};
 use axum::response::{IntoResponse, Response};
-
-/// The methods of the blob requests, which a browser asks about first.
-const METHODS: &str = "GET, HEAD, PUT, DELETE";
-/// The request headers the package sends with blob requests.
-const REQUEST_HEADERS: &str =
-    "authorization, cairndb-app-token, content-range, content-type, range";
-/// The answer headers the package reads.
-const EXPOSED_HEADERS: &str = "content-range, content-length";
-/// How long a browser may keep a preflight's answer, in seconds.
-const MAX_AGE: &str = "600";
+use cairndb_relay::web::{CORS_EXPOSED_HEADERS, CORS_MAX_AGE, CORS_METHODS, CORS_REQUEST_HEADERS};
 
 /// Where a request's `Origin` stands against the list.
 #[derive(Debug, PartialEq, Eq)]
@@ -65,15 +56,15 @@ pub(super) fn preflight(origin: &Origin) -> Response {
     headers.insert(header::ACCESS_CONTROL_ALLOW_ORIGIN, value.clone());
     headers.insert(
         header::ACCESS_CONTROL_ALLOW_METHODS,
-        HeaderValue::from_static(METHODS),
+        HeaderValue::from_static(CORS_METHODS),
     );
     headers.insert(
         header::ACCESS_CONTROL_ALLOW_HEADERS,
-        HeaderValue::from_static(REQUEST_HEADERS),
+        HeaderValue::from_static(CORS_REQUEST_HEADERS),
     );
     headers.insert(
         header::ACCESS_CONTROL_MAX_AGE,
-        HeaderValue::from_static(MAX_AGE),
+        HeaderValue::from_static(CORS_MAX_AGE),
     );
     headers.insert(header::VARY, HeaderValue::from_static("origin"));
     response
@@ -93,7 +84,7 @@ pub(super) fn allow(origin: &Origin, response: &mut Response) {
     headers.insert(header::ACCESS_CONTROL_ALLOW_ORIGIN, value.clone());
     headers.insert(
         header::ACCESS_CONTROL_EXPOSE_HEADERS,
-        HeaderValue::from_static(EXPOSED_HEADERS),
+        HeaderValue::from_static(CORS_EXPOSED_HEADERS),
     );
     headers.append(header::VARY, HeaderValue::from_static("origin"));
 }

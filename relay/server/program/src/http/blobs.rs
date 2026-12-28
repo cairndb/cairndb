@@ -15,10 +15,9 @@ use std::time::Duration;
 use axum::body::{Body, Bytes};
 use axum::extract::rejection::PathRejection;
 use axum::extract::{Extension, Path, State};
-use axum::http::{HeaderMap, HeaderValue, Method, StatusCode, Uri, header};
+use axum::http::{HeaderMap, Method, StatusCode, Uri, header};
 use axum::response::{IntoResponse, Response};
-use base64::Engine;
-use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+use cairndb_relay::web::{byte_range, content_range, lower_hexadecimal, session_token};
 use cairndb_relay::{BlobBytes, Deleted, MAX_BLOB_READ};
 use cairndb_sync::protocol::{ErrorCode, Value};
 use http_body_util::BodyExt;
@@ -91,10 +90,13 @@ pub(super) async fn blob(
     let Ok(Path((sync_id, address))) = path else {
         return refuse(ErrorCode::Malformed);
     };
-    let (Some(sync_id), Some(address)) = (hex::<16>(&sync_id), hex::<32>(&address)) else {
+    let (Some(sync_id), Some(address)) = (
+        lower_hexadecimal::<16>(&sync_id),
+        lower_hexadecimal::<32>(&address),
+    ) else {
         return refuse(ErrorCode::Malformed);
     };
-    let Some(token) = bearer(&headers) else {
+    let Some(token) = text(&headers, header::AUTHORIZATION).and_then(session_token) else {
         return refuse(ErrorCode::Unauthenticated);
     };
     let app_token = match app_token(&shared, &headers) {
@@ -133,8 +135,10 @@ async fn put_blob(
     let snapshot = uri
         .query()
         .is_some_and(|q| q.split('&').any(|pair| pair == "snapshot=1"));
-    let (start, length, size) = if let Some(range) = headers.get(header::CONTENT_RANGE) {
-        content_range(range).ok_or(ErrorCode::Malformed)?
+    let (start, length, size) = if headers.contains_key(header::CONTENT_RANGE) {
+        text(headers, header::CONTENT_RANGE)
+            .and_then(content_range)
+            .ok_or(ErrorCode::Malformed)?
     } else {
         let length = headers
             .get(header::CONTENT_LENGTH)
@@ -553,9 +557,12 @@ async fn get_blob(
     address: IpAddr,
     headers: &HeaderMap,
 ) -> Result<Response, ErrorCode> {
-    let (start, end) = match headers.get(header::RANGE) {
-        Some(range) => byte_range(range).ok_or(ErrorCode::Malformed)?,
-        None => (0, None),
+    let (start, end) = if headers.contains_key(header::RANGE) {
+        text(headers, header::RANGE)
+            .and_then(byte_range)
+            .ok_or(ErrorCode::Malformed)?
+    } else {
+        (0, None)
     };
     // The token and the access hook first, so that a refused client takes no memory.
     let (reply, answer) = oneshot::channel();
@@ -659,62 +666,9 @@ async fn delete_blob(shared: &Shared, key: BlobKey) -> Result<Response, ErrorCod
     Ok(status.into_response())
 }
 
-/// `N` bytes from lower-case hexadecimal.
-fn hex<const N: usize>(text: &str) -> Option<[u8; N]> {
-    let digits = text.as_bytes();
-    if digits.len() != 2 * N {
-        return None;
-    }
-    let value = |digit: u8| match digit {
-        b'0'..=b'9' => Some(digit - b'0'),
-        b'a'..=b'f' => Some(digit - b'a' + 10),
-        _ => None,
-    };
-    let mut out = [0; N];
-    for (byte, [high, low]) in out.iter_mut().zip(digits.as_chunks::<2>().0) {
-        *byte = value(*high)? << 4 | value(*low)?;
-    }
-    Some(out)
-}
-
-/// The session token of `Authorization: Bearer`, unpadded base64url.
-fn bearer(headers: &HeaderMap) -> Option<[u8; 32]> {
-    let value = headers.get(header::AUTHORIZATION)?.to_str().ok()?;
-    // The scheme's name is case-insensitive, and one or more spaces follow it (RFC 9110
-    // section 11.4).
-    let (scheme, token) = value.split_once(' ')?;
-    if !scheme.eq_ignore_ascii_case("bearer") {
-        return None;
-    }
-    let token = token.trim_start_matches(' ');
-    URL_SAFE_NO_PAD.decode(token).ok()?.try_into().ok()
-}
-
-/// `Content-Range: bytes {first}-{last}/{size}`: the part's start, its length and the blob's
-/// size.
-fn content_range(value: &HeaderValue) -> Option<(u64, u64, u64)> {
-    let text = value.to_str().ok()?.strip_prefix("bytes ")?;
-    let (span, size) = text.split_once('/')?;
-    let (first, last) = span.split_once('-')?;
-    let (first, last, size): (u64, u64, u64) =
-        (first.parse().ok()?, last.parse().ok()?, size.parse().ok()?);
-    if first > last || last >= size {
-        return None;
-    }
-    Some((first, last - first + 1, size))
-}
-
-/// `Range: bytes={first}-{last}` or `bytes={first}-`: the start, and the end after the last
-/// byte if given. One span only.
-fn byte_range(value: &HeaderValue) -> Option<(u64, Option<u64>)> {
-    let text = value.to_str().ok()?.strip_prefix("bytes=")?;
-    let (first, last) = text.split_once('-')?;
-    let first: u64 = first.parse().ok()?;
-    if last.is_empty() {
-        return Some((first, None));
-    }
-    let last: u64 = last.parse().ok()?;
-    (first <= last).then_some((first, Some(last.checked_add(1)?)))
+/// The header `name`, if it is there and is text.
+fn text(headers: &HeaderMap, name: header::HeaderName) -> Option<&str> {
+    headers.get(name)?.to_str().ok()
 }
 
 #[cfg(test)]
@@ -1091,43 +1045,5 @@ mod tests {
             drop(body);
             assert_eq!(memory.available_permits(), MAX_BLOB_READ);
         }
-    }
-
-    #[test]
-    fn paths_tokens_and_ranges_are_read_strictly() {
-        assert_eq!(hex::<2>("0aff"), Some([0x0a, 0xff]));
-        assert_eq!(hex::<2>("0AFF"), None, "lower case only");
-        assert_eq!(hex::<2>("0af"), None);
-        let mut headers = HeaderMap::new();
-        let token = URL_SAFE_NO_PAD.encode([7; 32]);
-        headers.insert(
-            header::AUTHORIZATION,
-            format!("Bearer {token}").parse().unwrap(),
-        );
-        assert_eq!(bearer(&headers), Some([7; 32]));
-        headers.insert(
-            header::AUTHORIZATION,
-            format!("bEARER {token}").parse().unwrap(),
-        );
-        assert_eq!(bearer(&headers), Some([7; 32]));
-        headers.insert(
-            header::AUTHORIZATION,
-            format!("Bearer   {token}").parse().unwrap(),
-        );
-        assert_eq!(bearer(&headers), Some([7; 32]), "more than one space");
-        headers.insert(header::AUTHORIZATION, "Bearer abc".parse().unwrap());
-        assert_eq!(bearer(&headers), None);
-        let range = |text: &'static str| HeaderValue::from_static(text);
-        assert_eq!(
-            content_range(&range("bytes 10-19/100")),
-            Some((10, 10, 100))
-        );
-        assert_eq!(content_range(&range("bytes 10-100/100")), None);
-        assert_eq!(content_range(&range("bytes 20-10/100")), None);
-        assert_eq!(byte_range(&range("bytes=5-9")), Some((5, Some(10))));
-        assert_eq!(byte_range(&range("bytes=5-")), Some((5, None)));
-        assert_eq!(byte_range(&range("bytes=9-5")), None);
-        assert_eq!(byte_range(&range("bytes=0-1,5-6")), None);
-        assert_eq!(byte_range(&range("bytes=-5")), None);
     }
 }

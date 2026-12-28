@@ -5,23 +5,33 @@
  */
 import { DurableObject } from "cloudflare:workers";
 import { accountRequest } from "./accounts.js";
-import { blobRequest, moveAttachments } from "./blobs.js";
-import { empty, preflight, RequestRates, refused, withCors } from "./http.js";
+import { blobRequest } from "./blobs.js";
+import {
+  empty,
+  loadRules,
+  preflight,
+  RequestRates,
+  RULES,
+  refusalOf,
+  refused,
+  TooMany,
+  withCors,
+} from "./http.js";
+import { Transfers, Unread } from "./memory.js";
+import { moveAttachments } from "./moves.js";
 import {
   code,
   initSync,
+  pong,
   RelayObject,
   refusal,
-  take_rolled_back,
   take_rows,
 } from "./pkg/cairndb_relay_cloudflare.js";
 import wasm from "./pkg/cairndb_relay_cloudflare_bg.wasm";
 
 initSync({ module: wasm });
+loadRules();
 
-/** The longest message (spec/sync.md section 14), and the longest before a login. */
-const MAX_MESSAGE = 6 << 20;
-const MAX_BEFORE_LOGIN = 256 << 10;
 /** What a socket may keep while the object sleeps. */
 const MAX_KEPT = 16_384;
 /** Less than the day after which the relay takes its clock to be wrong. */
@@ -47,8 +57,9 @@ export class Relay extends DurableObject {
   /** The timer for a short wait or for staying awake, and when it ends. */
   #timer = null;
   #timerEnds = Number.POSITIVE_INFINITY;
-  #maxConnections;
-  #perAddress;
+  /** The memory that clients hold: blob transfers, and what WebSockets have not read. */
+  transfers;
+  #unread = new Unread();
 
   constructor(ctx, env) {
     super(ctx, env);
@@ -66,68 +77,46 @@ export class Relay extends DurableObject {
 
   /** Builds the relay from the store, and its connections from what each socket keeps. */
   #wake() {
-    const variables = Object.fromEntries(
-      Object.entries(this.env).filter(
-        ([name, value]) => name.startsWith("CAIRNDB_RELAY_") && typeof value === "string",
-      ),
+    this.relay = new RelayObject(
+      this.ctx.storage,
+      JSON.stringify(variables(this.env)),
+      Boolean(this.env.CONTENT),
     );
-    this.#maxConnections = wholeNumber(variables, "CAIRNDB_RELAY_MAX_CONNECTIONS", 10_000);
-    this.#perAddress = wholeNumber(variables, "CAIRNDB_RELAY_CONNECTIONS_PER_ADDRESS", 32);
-    this.#open.clear();
-    const lost = [];
-    this.ctx.storage.transactionSync(() => {
-      this.relay = new RelayObject(this.ctx.storage.sql, JSON.stringify(variables));
-      for (const socket of this.ctx.getWebSockets()) {
-        const kept = socket.deserializeAttachment();
-        if (kept?.state && this.relay.restore(kept.id, kept.state)) {
-          this.#open.set(kept.id, { socket, label: kept.label });
-          this.#nextId = Math.max(this.#nextId, kept.id + 1);
-        } else {
-          lost.push(socket);
-        }
+    this.transfers = new Transfers(this.relay.transfers_per_address());
+    for (const socket of this.ctx.getWebSockets()) {
+      const kept = socket.deserializeAttachment();
+      // Closed before the sleep, and not told of since.
+      if (!kept || socket.readyState !== WebSocket.OPEN) continue;
+      this.#nextId = Math.max(this.#nextId, kept.id + 1);
+      if (kept.state && this.relay.restore(kept.id, kept.state)) {
+        this.#open.set(kept.id, { socket, label: kept.label });
+      } else {
+        // The device connects again.
+        close(socket, 1012);
       }
-      this.relay.woke(Date.now());
-    });
-    take_rolled_back();
+    }
+    this.relay.woke(Date.now());
     take_rows();
-    // The device connects again.
-    for (const socket of lost) close(socket, 1012);
   }
 
   /**
-   * Runs one event of the relay in one transaction. When the store asks to undo it, every write
-   * of the event is undone, and the relay is built again, since its memory may be ahead of the
-   * store. So it is after a fault in the relay's code, which leaves its memory in no known state.
+   * Runs one event of the relay, which keeps or undoes its writes itself. What it throws as a
+   * number is a refusal. Anything else is a fault that leaves the relay's memory in no known
+   * state: the object ends, and starts again from its store with the next request.
    */
   run(event, kind) {
-    let result;
-    let refusedWith;
-    let undone = false;
     try {
-      this.ctx.storage.transactionSync(() => {
-        try {
-          result = event(this.relay);
-        } catch (error) {
-          if (typeof error !== "number") throw error;
-          refusedWith = error;
-        }
-        undone = take_rolled_back();
-        if (undone) throw new Undone();
-      });
+      return event(this.relay);
     } catch (error) {
-      if (!(error instanceof Undone)) {
-        this.#wake();
-        throw error;
+      if (typeof error !== "number") {
+        console.error("cairndb-relay: a fault, so the relay starts again:", error);
+        this.ctx.abort("a fault in the relay");
       }
+      throw error;
+    } finally {
+      const [read, written] = take_rows();
+      this.log("event", { kind, read, written });
     }
-    const [read, written] = take_rows();
-    this.log("event", { kind, read, written });
-    if (undone) {
-      for (const id of this.#open.keys()) this.#keep(id);
-      this.#wake();
-    }
-    if (refusedWith !== undefined) throw refusedWith;
-    return result;
   }
 
   /** Sends what an event gave, and closes what it closed. */
@@ -137,11 +126,18 @@ export class Relay extends DurableObject {
       if (!socket) continue;
       if (typeof what === "number") {
         this.#open.delete(id);
+        this.#unread.forget(id);
         close(socket, what);
         continue;
       }
+      const messages = this.#unread.send(id, this.#open.get(id).label, what, Date.now());
+      if (!messages) {
+        this.#gone(id);
+        close(socket, 1013);
+        continue;
+      }
       try {
-        socket.send(what);
+        for (const message of messages) socket.send(message);
       } catch {
         this.#gone(id);
       }
@@ -164,18 +160,24 @@ export class Relay extends DurableObject {
   /**
    * Sees to it that the relay's next work is done: by a timer when it is due within seconds, else
    * by an alarm, which lets the object sleep. Stays awake while the relay would forget what still
-   * counts for a limit.
+   * counts for a limit, or a socket has much to read.
    */
   async plan() {
     const now = Date.now();
     const due = this.relay.wakes_at() ?? Number.POSITIVE_INFINITY;
     const awake = this.relay.awake_until(now);
     const short = due - now <= SHORT_WAIT ? due : undefined;
-    const ends = Math.min(short ?? Number.POSITIVE_INFINITY, awake ?? Number.POSITIVE_INFINITY);
-    if (ends < this.#timerEnds) {
+    const ends = Math.min(
+      short ?? Number.POSITIVE_INFINITY,
+      awake ?? Number.POSITIVE_INFINITY,
+      this.#unread.until(),
+    );
+    if (ends !== this.#timerEnds) {
       clearTimeout(this.#timer);
       this.#timerEnds = ends;
-      this.#timer = setTimeout(() => this.#timerEnded(), Math.max(0, ends - now));
+      if (ends < Number.POSITIVE_INFINITY) {
+        this.#timer = setTimeout(() => this.#timerEnded(), Math.max(0, ends - now));
+      }
     }
     const next = Math.min(short === undefined ? due : due + SHORT_WAIT, now + LONGEST_SLEEP);
     // An alarm that is sooner stays, and looks again then: each new one is a row written.
@@ -194,12 +196,18 @@ export class Relay extends DurableObject {
   }
 
   async #tick() {
+    for (const id of this.#unread.late(Date.now())) {
+      const socket = this.#open.get(id)?.socket;
+      this.#gone(id);
+      if (socket) close(socket, 1013);
+    }
     this.carryOut(this.run((relay) => relay.tick(Date.now()), "tick"));
     const held = this.relay.held();
     if (held) {
       console.warn(
         `cairndb-relay: the clock is ${Math.round(held / 60_000)} minutes past the last deletion ` +
-          "pass, so nothing is deleted now; if the clock is right, set CAIRNDB_RELAY_ACCEPT_CLOCK=1 once",
+          "pass, so nothing is deleted now; if the clock is right, set CAIRNDB_RELAY_ACCEPT_CLOCK=1 " +
+          "for one pass, then take it away",
       );
     }
     await this.plan();
@@ -216,10 +224,6 @@ export class Relay extends DurableObject {
     try {
       return await this.#answer(request);
     } catch (error) {
-      if (typeof error === "number") {
-        const value = error === code("tooLarge") ? this.relay.max_blob() : undefined;
-        return refused(refusal(error, value));
-      }
       console.error("cairndb-relay:", error);
       return refused(refusal(code("internal")));
     }
@@ -227,12 +231,18 @@ export class Relay extends DurableObject {
 
   async #answer(request) {
     const url = new URL(request.url);
-    const isAccount = url.pathname.startsWith("/v1/accounts/") && this.relay.serves_accounts();
+    const isAccount =
+      url.pathname.startsWith(RULES.accountsPath) &&
+      /^[^/]+$/.test(url.pathname.slice(RULES.accountsPath.length)) &&
+      this.relay.serves_accounts();
+    // The app's server asks for all its users from one address, so its requests do not count.
+    const isKnown =
+      isAccount && this.relay.has_account_key(request.headers.get("authorization") ?? "");
     const label = this.#label(request);
     if (label === undefined) return refused(refusal(code("malformed")));
-    if (!isAccount) {
+    if (!isKnown) {
       const wait = this.#rates.count(label, Date.now());
-      if (wait > 0) return refused(refusal(code("rateLimited"), wait));
+      if (wait > 0) return refusalOf(new TooMany(wait));
     }
     const origin = request.headers.get("origin");
     const let_in = origin === null ? 1 : this.relay.origin(origin);
@@ -240,45 +250,42 @@ export class Relay extends DurableObject {
       return let_in === 2 ? preflight(origin) : empty(403);
     }
     if (let_in === 0) return empty(403);
-    const answer = await this.#route(request, url, label, isAccount);
+    let answer;
+    try {
+      answer = await (isAccount
+        ? accountRequest(this, request, url.pathname, isKnown)
+        : this.#route(request, url, label));
+    } catch (error) {
+      answer = refusalOf(error, this.relay.max_blob());
+    }
     return let_in === 2 && answer.status !== 101 ? withCors(answer, origin) : answer;
   }
 
-  #route(request, url, label, isAccount) {
+  #route(request, url, label) {
     if (url.pathname === "/v1/health") return new Response("ok");
     if (url.pathname === "/v1/sync") {
       return request.method === "GET" ? this.#connect(request, label) : empty(501);
     }
-    if (isAccount) return accountRequest(this, request, url.pathname.slice("/v1/accounts/".length));
     const blob = url.pathname.match(/^\/v1\/blobs\/([^/]*)\/([^/]*)$/);
-    return blob ? blobRequest(this, request, url, blob[1], blob[2]) : empty(404);
+    return blob ? blobRequest(this, request, url, label, blob[1], blob[2]) : empty(404);
   }
 
   /** The label of the client's address, which Cloudflare gives in a header of its own. */
   #label(request) {
-    const name = this.env.CAIRNDB_TEST_ADDRESS_HEADER ?? "cf-connecting-ip";
+    const test = this.relay.is_local() ? this.env.CAIRNDB_TEST_ADDRESS_HEADER : undefined;
+    const name = test ?? "cf-connecting-ip";
     const address = request.headers.get(name)?.split(",").pop();
     return this.relay.label(address ?? "127.0.0.1");
   }
 
   async #connect(request, label) {
     if (request.headers.get("upgrade")?.toLowerCase() !== "websocket") return empty(426);
-    if (this.#open.size >= this.#maxConnections) return empty(503);
+    if (this.#open.size >= this.relay.max_connections()) return empty(503);
     let fromAddress = 0;
     for (const open of this.#open.values()) if (open.label === label) fromAddress += 1;
-    if (fromAddress >= this.#perAddress) return empty(429);
+    if (fromAddress >= this.relay.connections_per_address()) return empty(429);
     const id = this.#nextId++;
-    const token = request.headers.get("cairndb-app-token");
-    const outputs = this.run(
-      (relay) =>
-        relay.connect(
-          id,
-          label,
-          token === null ? undefined : new TextEncoder().encode(token),
-          Date.now(),
-        ),
-      "connect",
-    );
+    const outputs = this.run((relay) => relay.connect(id, label, Date.now()), "connect");
     const { 0: client, 1: socket } = new WebSocketPair();
     this.ctx.acceptWebSocket(socket);
     this.#open.set(id, { socket, label });
@@ -299,18 +306,19 @@ export class Relay extends DurableObject {
       close(socket, closeCode);
     };
     if (typeof message === "string") return refuse("malformed", 1002);
-    const most = this.relay.logged_in(id) ? MAX_MESSAGE : MAX_BEFORE_LOGIN;
+    const most = this.relay.logged_in(id) ? RULES.maxMessage : RULES.maxBeforeLogin;
     if (message.byteLength > most) return refuse("tooLarge", 1009, most);
-    const outputs = this.run(
-      (relay) => relay.receive(id, new Uint8Array(message), Date.now()),
-      "message",
-    );
+    const bytes = new Uint8Array(message);
+    const pinged = pong(bytes);
+    if (pinged !== undefined) this.#unread.read(id, pinged, Date.now());
+    const outputs = this.run((relay) => relay.receive(id, bytes, Date.now()), "message");
     this.carryOut(outputs);
     this.#keep(id);
     await this.plan();
   }
 
   #gone(id) {
+    this.#unread.forget(id);
     if (this.#open.delete(id)) this.run((relay) => relay.close(id, Date.now()), "close");
   }
 
@@ -324,22 +332,24 @@ export class Relay extends DurableObject {
   }
 }
 
-/** Thrown to undo a transaction. */
-class Undone extends Error {}
-
 /** Closes a socket that may be closed already. */
 function close(socket, closeCode) {
   try {
+    // Nothing of it is taken back should the object sleep before the socket is gone.
+    socket.serializeAttachment(null);
     socket.close(closeCode);
   } catch {}
 }
 
-/** The whole number from 1 in the variable `name`, or `usual`. */
-function wholeNumber(variables, name, usual) {
-  const text = variables[name];
-  if (text === undefined) return usual;
-  if (!/^[1-9][0-9]{0,14}$/.test(text)) {
-    throw new Error(`${name}: a whole number of at least 1, not ${text}`);
+/** The variables of the relay, each as a text: they may be numbers or booleans too. */
+function variables(env) {
+  const all = {};
+  for (const [name, value] of Object.entries(env)) {
+    if (!name.startsWith("CAIRNDB_RELAY_")) continue;
+    if (!["string", "number", "boolean"].includes(typeof value)) {
+      throw new Error(`${name}: a text or a number`);
+    }
+    all[name] = String(value);
   }
-  return Number(text);
+  return all;
 }

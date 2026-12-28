@@ -1,15 +1,13 @@
-//! The program's configuration, read from environment variables: where to listen, where the
-//! store is, the relay's public origin, and the operator's settings (`spec/sync.md` section 16,
-//! "Relay operator settings"). The origin and the admission policy are required; every other
-//! value has a default. The limits of section 14 may be lowered, never raised
-//! ([`Settings::check`]). The program's own limits on connections and memory, the proxies it
-//! trusts, and the web origins it lets in (CORS) are read here too; the keys and the object storage's
-//! settings in modules of their own (`keys`, `object_storage::settings`).
+//! The program's configuration, read from environment variables. What every server of the relay
+//! shares (its origin, admission, keys, limits and web origins) is [`Operator`]'s; here are what
+//! only the program has: where to listen and keep the store, the proxies it trusts, and its memory.
+//! The key files and the object storage's settings are in modules of their own (`keys`,
+//! `object_storage::settings`).
 
 use std::net::SocketAddr;
 use std::path::PathBuf;
 
-use cairndb_relay::{AccountKeys, Admission, MAX_BLOB_READ, Operator, Settings};
+use cairndb_relay::{AccountKeys, Admission, MAX_BLOB_READ, Operator, Settings, number};
 use cairndb_sync::protocol::MAX_MESSAGE_BYTES;
 
 use crate::keys::read_keys;
@@ -101,11 +99,6 @@ pub struct Config {
     pub allowed_origins: Vec<String>,
 }
 
-/// Connections open at once unless the operator sets another number.
-const DEFAULT_MAX_CONNECTIONS: usize = 10_000;
-/// Connections per client address unless the operator sets another number.
-const DEFAULT_CONNECTIONS_PER_ADDRESS: usize = 32;
-const DEFAULT_TRANSFERS_PER_ADDRESS: usize = 8;
 /// Memory for bytes in flight unless the operator sets another amount: 256 MiB.
 const DEFAULT_BUFFER_BYTES: usize = 256 << 20;
 /// The least memory for bytes in flight: twice an upload part or a download answer, and a largest
@@ -133,6 +126,9 @@ impl Config {
             admission,
             account_keys,
             allowed_origins,
+            max_connections,
+            connections_per_address,
+            transfers_per_address,
         } = Operator::from_variables(&variable, |name| {
             read_keys(&variable, name, &mut key_file_warnings)
         })?;
@@ -152,25 +148,7 @@ impl Config {
                 .collect::<Result<_, _>>()?,
             None => LOOPBACK.to_vec(),
         };
-        let max_connections = number(
-            &variable,
-            "CAIRNDB_RELAY_MAX_CONNECTIONS",
-            DEFAULT_MAX_CONNECTIONS,
-            1,
-        )?;
         let most = tokio::sync::Semaphore::MAX_PERMITS;
-        let connections_per_address = number(
-            &variable,
-            "CAIRNDB_RELAY_CONNECTIONS_PER_ADDRESS",
-            DEFAULT_CONNECTIONS_PER_ADDRESS,
-            1,
-        )?;
-        let transfers_per_address = number(
-            &variable,
-            "CAIRNDB_RELAY_TRANSFERS_PER_ADDRESS",
-            DEFAULT_TRANSFERS_PER_ADDRESS,
-            1,
-        )?;
         let (buffer_bytes, transfer_bytes, reply_bytes) = buffer(&variable)?;
         if max_connections > most || buffer_bytes > most {
             return Err(format!(
@@ -295,7 +273,6 @@ impl Config {
     }
 }
 
-/// The whole number in `name`, at least `least`; `default` when it is not set.
 /// `CAIRNDB_RELAY_CLIENT_ADDRESS_HEADER`, if set: it must be a header name.
 fn header_name(variable: &impl Fn(&str) -> Option<String>) -> Result<Option<String>, String> {
     let name = variable("CAIRNDB_RELAY_CLIENT_ADDRESS_HEADER").filter(|h| !h.is_empty());
@@ -304,23 +281,6 @@ fn header_name(variable: &impl Fn(&str) -> Option<String>) -> Result<Option<Stri
             "CAIRNDB_RELAY_CLIENT_ADDRESS_HEADER: not a header name: {name}"
         )),
         name => Ok(name),
-    }
-}
-
-fn number(
-    variable: &impl Fn(&str) -> Option<String>,
-    name: &str,
-    default: usize,
-    least: usize,
-) -> Result<usize, String> {
-    let Some(text) = variable(name) else {
-        return Ok(default);
-    };
-    match text.parse::<usize>() {
-        Ok(value) if value >= least => Ok(value),
-        _ => Err(format!(
-            "{name}: a whole number of at least {least}, not {text}"
-        )),
     }
 }
 
@@ -402,19 +362,6 @@ mod tests {
 
     const ORIGIN: (&str, &str) = ("CAIRNDB_RELAY_ORIGIN", "https://relay.example.org");
     const OPEN: (&str, &str) = ("CAIRNDB_RELAY_ADMISSION", "open");
-
-    #[test]
-    fn admission_must_be_chosen() {
-        assert!(
-            config(&[ORIGIN])
-                .unwrap_err()
-                .contains("CAIRNDB_RELAY_ADMISSION")
-        );
-        assert!(config(&[ORIGIN, ("CAIRNDB_RELAY_ADMISSION", "maybe")]).is_err());
-        let closed = config(&[ORIGIN, ("CAIRNDB_RELAY_ADMISSION", "closed")]).unwrap();
-        assert!(matches!(closed.admission, Admission::Closed));
-        assert_eq!(closed.settings.databases_per_address, None);
-    }
 
     const KEY: &str = "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f";
 
@@ -555,42 +502,6 @@ mod tests {
     }
 
     #[test]
-    fn allowed_origins_are_exact_origins() {
-        assert_eq!(
-            config(&[ORIGIN, OPEN]).unwrap().allowed_origins,
-            Vec::<String>::new()
-        );
-        let two = (
-            "CAIRNDB_RELAY_ALLOWED_ORIGINS",
-            "https://App.example.org:443, http://localhost:5173,",
-        );
-        assert_eq!(
-            config(&[ORIGIN, OPEN, two]).unwrap().allowed_origins,
-            ["https://app.example.org", "http://localhost:5173"]
-        );
-        for bad in ["*", "https://app.example.org/", "app.example.org", "null"] {
-            let given = ("CAIRNDB_RELAY_ALLOWED_ORIGINS", bad);
-            assert!(config(&[ORIGIN, OPEN, given]).is_err(), "{bad}");
-        }
-    }
-
-    #[test]
-    fn an_open_relay_limits_databases_per_address() {
-        let open = config(&[ORIGIN, OPEN]).unwrap();
-        assert_eq!(open.settings.databases_per_address, Some(10));
-        let per = ("CAIRNDB_RELAY_DATABASES_PER_ADDRESS", "100");
-        assert_eq!(
-            config(&[ORIGIN, OPEN, per])
-                .unwrap()
-                .settings
-                .databases_per_address,
-            Some(100)
-        );
-        let none = ("CAIRNDB_RELAY_DATABASES_PER_ADDRESS", "0");
-        assert!(config(&[ORIGIN, OPEN, none]).is_err());
-    }
-
-    #[test]
     fn the_origin_and_admission_are_required() {
         assert!(config(&[OPEN]).is_err());
         let config = config(&[ORIGIN, OPEN]).unwrap();
@@ -611,50 +522,6 @@ mod tests {
         assert_eq!(config.reply_bytes, 64 << 20);
         assert_eq!(config.message_bytes(), 64 << 20);
         assert_eq!(config.warnings(), Vec::<String>::new());
-    }
-
-    /// The relay's origin is kept as devices sign it, whatever case or trailing `/` it is
-    /// written with; anything that is not an origin stops the relay at start.
-    #[test]
-    fn the_origin_is_kept_as_devices_sign_it() {
-        for given in [
-            "https://relay.example.org",
-            "https://relay.example.org/",
-            "HTTPS://Relay.Example.org:443/",
-            " https://relay.example.org ",
-        ] {
-            let origin = ("CAIRNDB_RELAY_ORIGIN", given);
-            assert_eq!(
-                config(&[origin, OPEN]).unwrap().settings.origin,
-                "https://relay.example.org",
-                "{given}"
-            );
-        }
-        for bad in [
-            "relay.example.org",
-            "https://relay.example.org/sync",
-            "https://relay.example.org//",
-            "ftp://relay.example.org",
-        ] {
-            let origin = ("CAIRNDB_RELAY_ORIGIN", bad);
-            assert!(config(&[origin, OPEN]).is_err(), "{bad}");
-        }
-        // Origins that devices refuse, which would leave a relay no device can use.
-        for bad in [
-            "https://relay_x.example.org",
-            "https://relay.example.org,https://other.example.org",
-            "https://relay,x.example.org",
-            "https://relay\\x.example.org",
-            "https://relay.example.org:0",
-            "https://a:b:8080",
-            "https://[::1]x",
-        ] {
-            let origin = ("CAIRNDB_RELAY_ORIGIN", bad);
-            let error = config(&[origin, OPEN]).unwrap_err();
-            assert!(error.starts_with("CAIRNDB_RELAY_ORIGIN: "), "{error}");
-        }
-        let local = ("CAIRNDB_RELAY_ORIGIN", "http://[::1]:8080");
-        assert!(config(&[local, OPEN]).is_ok());
     }
 
     /// Blob transfers have half the buffer unless set, large replies half of the rest,
@@ -784,26 +651,5 @@ mod tests {
             short.unwrap_err(),
             "CAIRNDB_RELAY_UNFINISHED_UPLOAD_DAYS: a number of days, at least 1"
         );
-    }
-
-    /// The attachment grace period is 30 days by default, and a whole number of days of at
-    /// least 7 (`spec/sync.md` section 4.1).
-    #[test]
-    fn the_attachment_grace_period_is_days_of_at_least_seven() {
-        let grace = |days| config(&[ORIGIN, OPEN, ("CAIRNDB_RELAY_ATTACHMENT_GRACE_DAYS", days)]);
-        assert_eq!(
-            config(&[ORIGIN, OPEN]).unwrap().settings.attachment_grace,
-            30 * DAY
-        );
-        assert_eq!(grace("7").unwrap().settings.attachment_grace, 7 * DAY);
-        assert_eq!(grace("365").unwrap().settings.attachment_grace, 365 * DAY);
-        assert_eq!(
-            grace("6").unwrap_err(),
-            "CAIRNDB_RELAY_ATTACHMENT_GRACE_DAYS: a number of days, at least 7"
-        );
-        let huge = u64::MAX.to_string();
-        for refused in ["0", "-7", "7.5", "a week", "", huge.as_str()] {
-            assert!(grace(refused).is_err(), "{refused:?}");
-        }
     }
 }

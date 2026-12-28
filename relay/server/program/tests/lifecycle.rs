@@ -26,6 +26,7 @@ fn the_health_command_says_whether_the_relay_answers() {
 #[cfg(unix)]
 #[test]
 fn on_sigterm_the_relay_says_goodbye_and_exits() {
+    use std::process::Command;
     use std::time::Duration;
 
     use cairndb_sync::protocol::{Body, ErrorCode, Message as Wire};

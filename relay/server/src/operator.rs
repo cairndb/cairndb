@@ -7,12 +7,12 @@
 
 use cairndb_crypto::Key;
 use cairndb_sync::protocol::{Connection, SyncOptions};
-use sha2::{Digest, Sha256};
-use zeroize::Zeroizing;
 
 use crate::access::{Access, AdmissionRequest, Admit, Open};
 use crate::admission::TokenAdmission;
-use crate::settings::Settings;
+use crate::keys::AccountKeys;
+use crate::origin::normalize;
+use crate::settings::{DAY, MINUTE, Settings};
 
 /// What the operator sets for any server that runs the relay.
 #[derive(Clone, Debug)]
@@ -25,11 +25,19 @@ pub struct Operator {
     pub account_keys: AccountKeys,
     /// The web origins let in (`CAIRNDB_RELAY_ALLOWED_ORIGINS`).
     pub allowed_origins: Vec<String>,
+    /// The most connections open at once (`CAIRNDB_RELAY_MAX_CONNECTIONS`).
+    pub max_connections: usize,
+    /// The most connections one client address may hold open
+    /// (`CAIRNDB_RELAY_CONNECTIONS_PER_ADDRESS`).
+    pub connections_per_address: usize,
+    /// The most blob uploads and downloads one client address may have in flight
+    /// (`CAIRNDB_RELAY_TRANSFERS_PER_ADDRESS`).
+    pub transfers_per_address: usize,
 }
 
 impl Operator {
     /// What `variable` gives, for example `std::env::var`, with the keys that `keys` reads for a
-    /// variable's name: [`parse_keys`] of its text, or of a file's.
+    /// variable's name: [`parse_keys`](crate::parse_keys) of its text, or of a file's.
     ///
     /// # Errors
     ///
@@ -64,6 +72,11 @@ impl Operator {
                 .map_or(invalid.field, |(name, _)| name);
             if IN_DAYS.contains(&invalid.field) {
                 format!("{name}: a number of days, at least {}", invalid.least / DAY)
+            } else if invalid.field == "silence_check" {
+                format!(
+                    "{name}: a number of minutes, at most {}",
+                    invalid.most / MINUTE
+                )
             } else {
                 format!("{name}: from {} to {}", invalid.least, invalid.most)
             }
@@ -73,6 +86,14 @@ impl Operator {
             admission,
             account_keys,
             allowed_origins: allowed_origins(variable)?,
+            max_connections: number(variable, "CAIRNDB_RELAY_MAX_CONNECTIONS", 10_000, 1)?,
+            connections_per_address: number(
+                variable,
+                "CAIRNDB_RELAY_CONNECTIONS_PER_ADDRESS",
+                32,
+                1,
+            )?,
+            transfers_per_address: number(variable, "CAIRNDB_RELAY_TRANSFERS_PER_ADDRESS", 8, 1)?,
         })
     }
 }
@@ -165,6 +186,7 @@ const VARIABLES: &[(&str, &str)] = &[
         "CAIRNDB_RELAY_DEVICE_LIST_CACHE_BYTES",
         "device_list_cache_bytes",
     ),
+    ("CAIRNDB_RELAY_SILENCE_CHECK_MINUTES", "silence_check"),
     ("CAIRNDB_RELAY_SNAPSHOT_GRACE_DAYS", "snapshot_grace"),
     ("CAIRNDB_RELAY_ATTACHMENT_GRACE_DAYS", "attachment_grace"),
     (
@@ -179,9 +201,6 @@ const IN_DAYS: &[&str] = &[
     "attachment_grace",
     "unfinished_blob_lifetime",
 ];
-
-/// A day, in milliseconds.
-const DAY: u64 = 24 * 60 * 60_000;
 
 /// `CAIRNDB_RELAY_ADMISSION`, and with `token` its keys. No default: whether anyone may
 /// create databases is the operator's choice to make.
@@ -312,6 +331,7 @@ fn set(settings: &mut Settings, field: &str, value: u64) -> Result<(), ()> {
         "batches_per_second" => settings.batches_per_second = small(value)?,
         "batch_burst" => settings.batch_burst = small(value)?,
         "device_list_cache_bytes" => settings.device_list_cache_bytes = size(value)?,
+        "silence_check" => settings.silence_check = value.checked_mul(MINUTE).ok_or(())?,
         "snapshot_grace" => settings.snapshot_grace = value.checked_mul(DAY).ok_or(())?,
         "attachment_grace" => settings.attachment_grace = value.checked_mul(DAY).ok_or(())?,
         "unfinished_blob_lifetime" => {
@@ -322,7 +342,12 @@ fn set(settings: &mut Settings, field: &str, value: u64) -> Result<(), ()> {
     Ok(())
 }
 
-fn number(
+/// The whole number in the variable `name`, at least `least`; `default` when it is not set.
+///
+/// # Errors
+///
+/// A message naming the variable: it holds something else.
+pub fn number(
     variable: &impl Fn(&str) -> Option<String>,
     name: &str,
     default: usize,
@@ -339,155 +364,150 @@ fn number(
     }
 }
 
-/// The keys of the app's server for the requests about accounts. Only the SHA-256 of each is
-/// kept: comparing those tells nothing of a key by the time it takes, and none is left to leak.
-#[derive(Clone, Default, PartialEq, Eq)]
-pub struct AccountKeys(Vec<[u8; 32]>);
-
-impl AccountKeys {
-    /// These keys, each 32 random bytes.
-    #[must_use]
-    pub fn new(keys: &[Key]) -> Self {
-        let hash = |key: &Key| Sha256::digest(key.as_bytes()).into();
-        Self(keys.iter().map(hash).collect())
-    }
-
-    /// Whether there is no key: the requests about accounts are then not served.
-    #[must_use]
-    pub fn is_empty(&self) -> bool {
-        self.0.is_empty()
-    }
-
-    /// Whether `key` is one of them.
-    #[must_use]
-    pub fn accept(&self, key: &[u8; 32]) -> bool {
-        self.0.contains(&Sha256::digest(key).into())
-    }
-}
-
-impl std::fmt::Debug for AccountKeys {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "AccountKeys({} keys)", self.0.len())
-    }
-}
-
-/// The keys in `text`, at least one: each 64 hexadecimal digits, separated by commas, spaces or
-/// lines. The message never shows a key.
-///
-/// # Errors
-///
-/// A message naming `name`: a key is not written so, or there is none.
-pub fn parse_keys(name: &str, text: &str) -> Result<Vec<Key>, String> {
-    let keys = text
-        .split(|c: char| c == ',' || c.is_whitespace())
-        .filter(|part| !part.is_empty())
-        .map(|part| hexadecimal_key(part).map(|key| Key::copy_from(&key)))
-        .collect::<Option<Vec<_>>>()
-        .ok_or(format!(
-            "{name}: each key is 64 hexadecimal digits (32 bytes, as `openssl rand -hex 32` gives)"
-        ))?;
-    if keys.is_empty() {
-        return Err(format!("{name}: no key"));
-    }
-    Ok(keys)
-}
-
-/// The 32 bytes that `text` gives as 64 hexadecimal digits.
-#[must_use]
-pub fn hexadecimal_key(text: &str) -> Option<Zeroizing<[u8; 32]>> {
-    let digits = text.as_bytes();
-    if digits.len() != 64 || !digits.iter().all(u8::is_ascii_hexdigit) {
-        return None;
-    }
-    let mut key = Zeroizing::new([0; 32]);
-    for (byte, pair) in key.iter_mut().zip(digits.chunks(2)) {
-        let pair = std::str::from_utf8(pair).ok()?;
-        *byte = u8::from_str_radix(pair, 16).ok()?;
-    }
-    Some(key)
-}
-
-/// An origin as a browser writes it in `Origin`: `scheme://host[:port]` in lower case, the
-/// scheme `https` or `http`, without the scheme's default port. `None` for anything else, such
-/// as a path, `*` or `null`.
-#[must_use]
-pub fn normalize(text: &str) -> Option<String> {
-    if !text.is_ascii() {
-        return None;
-    }
-    let text = text.trim().to_ascii_lowercase();
-    let (scheme, rest) = text.split_once("://")?;
-    let default = match scheme {
-        "https" => 443,
-        "http" => 80,
-        _ => return None,
-    };
-    let bad = |c: char| matches!(c, '/' | '?' | '#' | '@' | '*' | ' ') || c.is_control();
-    if rest.is_empty() || rest.contains(bad) {
-        return None;
-    }
-    // An IPv6 host is in brackets; the port follows the last colon outside them.
-    let (host, port) = match rest.rfind(':') {
-        Some(at) if !rest[at..].contains(']') => (&rest[..at], Some(&rest[at + 1..])),
-        _ => (rest, None),
-    };
-    if host.is_empty() {
-        return None;
-    }
-    let Some(port) = port else {
-        return Some(format!("{scheme}://{host}"));
-    };
-    if port.is_empty() || !port.bytes().all(|b| b.is_ascii_digit()) {
-        return None;
-    }
-    // The port as a number: `:0443` is the default port too.
-    match port.parse::<u16>().ok()? {
-        port if port == default => Some(format!("{scheme}://{host}")),
-        port => Some(format!("{scheme}://{host}:{port}")),
-    }
-}
-
 #[cfg(test)]
 mod tests {
+    use std::collections::HashMap;
+
     use super::*;
 
+    fn config(pairs: &[(&str, &str)]) -> Result<Operator, String> {
+        let vars: HashMap<_, _> = pairs.iter().copied().collect();
+        let variable = |name: &str| vars.get(name).map(|value| (*value).to_owned());
+        Operator::from_variables(&variable, |name| {
+            variable(name)
+                .map(|text| crate::parse_keys(name, &text))
+                .transpose()
+        })
+    }
+
+    const ORIGIN: (&str, &str) = ("CAIRNDB_RELAY_ORIGIN", "https://relay.example.org");
+    const OPEN: (&str, &str) = ("CAIRNDB_RELAY_ADMISSION", "open");
+
     #[test]
-    fn origins_are_written_as_browsers_write_them() {
+    fn admission_must_be_chosen() {
+        assert!(
+            config(&[ORIGIN])
+                .unwrap_err()
+                .contains("CAIRNDB_RELAY_ADMISSION")
+        );
+        assert!(config(&[ORIGIN, ("CAIRNDB_RELAY_ADMISSION", "maybe")]).is_err());
+        let closed = config(&[ORIGIN, ("CAIRNDB_RELAY_ADMISSION", "closed")]).unwrap();
+        assert!(matches!(closed.admission, Admission::Closed));
+        assert_eq!(closed.settings.databases_per_address, None);
+    }
+
+    #[test]
+    fn allowed_origins_are_exact_origins() {
         assert_eq!(
-            normalize("HTTPS://App.Example.org:443").as_deref(),
-            Some("https://app.example.org")
+            config(&[ORIGIN, OPEN]).unwrap().allowed_origins,
+            Vec::<String>::new()
+        );
+        let two = (
+            "CAIRNDB_RELAY_ALLOWED_ORIGINS",
+            "https://App.example.org:443, http://localhost:5173,",
         );
         assert_eq!(
-            normalize("http://localhost:5173").as_deref(),
-            Some("http://localhost:5173")
+            config(&[ORIGIN, OPEN, two]).unwrap().allowed_origins,
+            ["https://app.example.org", "http://localhost:5173"]
         );
-        assert_eq!(
-            normalize("http://[::1]:8080").as_deref(),
-            Some("http://[::1]:8080")
-        );
-        assert_eq!(normalize("http://[::1]").as_deref(), Some("http://[::1]"));
-        assert_eq!(
-            normalize("https://app.example.org:0443").as_deref(),
-            Some("https://app.example.org")
-        );
-        assert_eq!(
-            normalize("http://localhost:08080").as_deref(),
-            Some("http://localhost:8080")
-        );
-        for bad in [
-            "*",
-            "null",
-            "app.example.org",
-            "https://app.example.org/",
-            "https://app.example.org/path",
-            "ftp://app.example.org",
-            "https://user@app.example.org",
-            "https://app.example.org:",
-            "https://app.example.org:99999",
-            "https://",
-            "https://ex\u{e4}mple.org",
-        ] {
-            assert_eq!(normalize(bad), None, "{bad}");
+        for bad in ["*", "https://app.example.org/", "app.example.org", "null"] {
+            let given = ("CAIRNDB_RELAY_ALLOWED_ORIGINS", bad);
+            assert!(config(&[ORIGIN, OPEN, given]).is_err(), "{bad}");
         }
+    }
+
+    #[test]
+    fn an_open_relay_limits_databases_per_address() {
+        let open = config(&[ORIGIN, OPEN]).unwrap();
+        assert_eq!(open.settings.databases_per_address, Some(10));
+        let per = ("CAIRNDB_RELAY_DATABASES_PER_ADDRESS", "100");
+        assert_eq!(
+            config(&[ORIGIN, OPEN, per])
+                .unwrap()
+                .settings
+                .databases_per_address,
+            Some(100)
+        );
+        let none = ("CAIRNDB_RELAY_DATABASES_PER_ADDRESS", "0");
+        assert!(config(&[ORIGIN, OPEN, none]).is_err());
+    }
+
+    /// The relay's origin is kept as devices sign it, whatever case or trailing `/` it is
+    /// written with; anything that is not an origin stops the relay at start.
+    #[test]
+    fn the_origin_is_kept_as_devices_sign_it() {
+        for given in [
+            "https://relay.example.org",
+            "https://relay.example.org/",
+            "HTTPS://Relay.Example.org:443/",
+            " https://relay.example.org ",
+        ] {
+            let origin = ("CAIRNDB_RELAY_ORIGIN", given);
+            assert_eq!(
+                config(&[origin, OPEN]).unwrap().settings.origin,
+                "https://relay.example.org",
+                "{given}"
+            );
+        }
+        for bad in [
+            "relay.example.org",
+            "https://relay.example.org/sync",
+            "https://relay.example.org//",
+            "ftp://relay.example.org",
+        ] {
+            let origin = ("CAIRNDB_RELAY_ORIGIN", bad);
+            assert!(config(&[origin, OPEN]).is_err(), "{bad}");
+        }
+        // Origins that devices refuse, which would leave a relay no device can use.
+        for bad in [
+            "https://relay_x.example.org",
+            "https://relay.example.org,https://other.example.org",
+            "https://relay,x.example.org",
+            "https://relay\\x.example.org",
+            "https://relay.example.org:0",
+            "https://a:b:8080",
+            "https://[::1]x",
+        ] {
+            let origin = ("CAIRNDB_RELAY_ORIGIN", bad);
+            let error = config(&[origin, OPEN]).unwrap_err();
+            assert!(error.starts_with("CAIRNDB_RELAY_ORIGIN: "), "{error}");
+        }
+        let local = ("CAIRNDB_RELAY_ORIGIN", "http://[::1]:8080");
+        assert!(config(&[local, OPEN]).is_ok());
+    }
+
+    /// The attachment grace period is 30 days by default, and a whole number of days of at
+    /// least 7 (`spec/sync.md` section 4.1).
+    #[test]
+    fn the_attachment_grace_period_is_days_of_at_least_seven() {
+        let grace = |days| config(&[ORIGIN, OPEN, ("CAIRNDB_RELAY_ATTACHMENT_GRACE_DAYS", days)]);
+        assert_eq!(
+            config(&[ORIGIN, OPEN]).unwrap().settings.attachment_grace,
+            30 * DAY
+        );
+        assert_eq!(grace("7").unwrap().settings.attachment_grace, 7 * DAY);
+        assert_eq!(grace("365").unwrap().settings.attachment_grace, 365 * DAY);
+        assert_eq!(
+            grace("6").unwrap_err(),
+            "CAIRNDB_RELAY_ATTACHMENT_GRACE_DAYS: a number of days, at least 7"
+        );
+        let huge = u64::MAX.to_string();
+        for refused in ["0", "-7", "7.5", "a week", "", huge.as_str()] {
+            assert!(grace(refused).is_err(), "{refused:?}");
+        }
+    }
+
+    #[test]
+    fn silence_is_checked_at_least_every_ten_minutes() {
+        let check = |minutes| {
+            let set = ("CAIRNDB_RELAY_SILENCE_CHECK_MINUTES", minutes);
+            config(&[ORIGIN, OPEN, set]).map(|operator| operator.settings.silence_check)
+        };
+        assert_eq!(config(&[ORIGIN, OPEN]).unwrap().settings.silence_check, 0);
+        assert_eq!(check("10").unwrap(), 10 * MINUTE);
+        assert_eq!(
+            check("11").unwrap_err(),
+            "CAIRNDB_RELAY_SILENCE_CHECK_MINUTES: a number of minutes, at most 10"
+        );
     }
 }

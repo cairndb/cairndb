@@ -30,6 +30,12 @@
 #[cfg(target_family = "wasm")]
 extern crate cairndb_durable_sqlite as rusqlite;
 
+/// How many tables and the like the file holds.
+#[cfg(not(target_family = "wasm"))]
+const COUNT_TABLES: &str = "SELECT COUNT(*) FROM sqlite_schema";
+#[cfg(target_family = "wasm")]
+use rusqlite::COUNT_TABLES;
+
 mod accounts;
 mod objects;
 #[cfg(test)]
@@ -262,15 +268,27 @@ impl SqliteStore {
         db.pragma_update(None, "foreign_keys", "OFF")?;
         // So that a row that `INSERT OR REPLACE` takes away counts as deleted (`accounts`).
         db.pragma_update(None, "recursive_triggers", "ON")?;
-        // Taking the write lock now makes a second process fail here, not at its first write.
-        db.execute_batch("BEGIN IMMEDIATE;")?;
-        let result = Self::create_or_check(&db);
-        db.execute_batch(if result.is_ok() {
-            "COMMIT;"
-        } else {
-            "ROLLBACK;"
-        })?;
-        result?;
+        #[cfg(not(target_family = "wasm"))]
+        {
+            // Taking the write lock now makes a second process fail here, not at its first write.
+            db.execute_batch("BEGIN IMMEDIATE;")?;
+            let result = Self::create_or_check(&db);
+            db.execute_batch(if result.is_ok() {
+                "COMMIT;"
+            } else {
+                "ROLLBACK;"
+            })?;
+            result?;
+        }
+        #[cfg(target_family = "wasm")]
+        {
+            let mut result = Ok(());
+            db.transaction(&mut || {
+                result = Self::create_or_check(&db);
+                result.is_ok()
+            })?;
+            result?;
+        }
         // Only once the file is known to be a relay store: the journal mode stays in the file.
         db.pragma_update(None, "journal_mode", "WAL")?;
         db.pragma_update(None, "synchronous", "FULL")?;
@@ -302,8 +320,7 @@ impl SqliteStore {
     fn create_or_check(db: &Connection) -> rusqlite::Result<()> {
         let application: i64 = db.query_row("PRAGMA application_id", [], |row| row.get(0))?;
         let version: i64 = db.query_row("PRAGMA user_version", [], |row| row.get(0))?;
-        let tables: i64 =
-            db.query_row("SELECT COUNT(*) FROM sqlite_schema", [], |row| row.get(0))?;
+        let tables: i64 = db.query_row(COUNT_TABLES, [], |row| row.get(0))?;
         if application == 0 && version == 0 && tables == 0 {
             db.execute_batch(SCHEMA)?;
             db.execute_batch(MARKS)?;
@@ -397,6 +414,18 @@ impl RelayStore for SqliteStore {
         let _ = self.db.execute_batch("ROLLBACK");
         // If this fails, `begin` tries again before the next transaction.
         let _ = self.relax(false);
+    }
+
+    /// A Durable Object takes a transaction only as a function.
+    #[cfg(target_family = "wasm")]
+    fn transaction<H>(
+        holder: &mut H,
+        store: fn(&mut H) -> &mut Self,
+        _: cairndb_relay::Writes,
+        work: &mut dyn FnMut(&mut H) -> bool,
+    ) -> rusqlite::Result<()> {
+        let db = store(holder).db.clone();
+        db.transaction(&mut || work(holder))
     }
 
     fn database(&self, sync_id: &SyncId) -> rusqlite::Result<Option<DatabaseRecord>> {
@@ -693,11 +722,14 @@ impl RelayStore for SqliteStore {
     }
 
     fn reports(&self, sync_id: &SyncId) -> rusqlite::Result<Reports> {
-        let mut query = self
-            .db
-            .prepare_cached("SELECT device, sequence, bytes FROM reports WHERE sync_id = ?1")?;
+        let mut query = self.db.prepare_cached(
+            "SELECT device, CAST(sequence AS TEXT), bytes FROM reports WHERE sync_id = ?1",
+        )?;
         let rows = query.query_map([sync_id], |row| {
-            Ok((row.get(0)?, (number(row.get(1)?), row.get(2)?)))
+            Ok((
+                row.get(0)?,
+                (number(exact(&row.get::<_, String>(1)?)?), row.get(2)?),
+            ))
         })?;
         rows.collect()
     }
@@ -1163,6 +1195,13 @@ impl RelayStore for SqliteStore {
         Ok(())
     }
 
+    fn oldest_mailbox(&self) -> rusqlite::Result<Option<u64>> {
+        self.db
+            .prepare_cached("SELECT created FROM mailboxes ORDER BY created LIMIT 1")?
+            .query_row([], |row| row.get(0))
+            .optional()
+    }
+
     fn delete_mailboxes_until(&mut self, time: u64) -> rusqlite::Result<()> {
         self.db
             .prepare_cached(
@@ -1185,6 +1224,13 @@ fn bits(value: u64) -> i64 {
 
 fn number(stored: i64) -> u64 {
     u64::from_ne_bytes(stored.to_ne_bytes())
+}
+
+/// A number that a device chose, as text: a Durable Object gives numbers as JavaScript's, which are
+/// exact only to 2^53.
+fn exact(text: &str) -> rusqlite::Result<i64> {
+    text.parse()
+        .map_err(|_| rusqlite::Error::InvalidParameterName(format!("not a number: {text}")))
 }
 
 /// A session's signers as stored: each sync id (16 bytes) then its signer (32 bytes).
@@ -1532,7 +1578,10 @@ mod tests {
         );
         store.put_mailbox_slot(&[1; 16], 1, b"m", 50).unwrap();
         assert_eq!(store.mailbox_created(&[1; 16]).unwrap(), Some(50));
+        store.put_mailbox_slot(&[2; 16], 1, b"m", 60).unwrap();
+        assert_eq!(store.oldest_mailbox().unwrap(), Some(50));
         store.delete_mailboxes_until(50).unwrap();
+        assert_eq!(store.oldest_mailbox().unwrap(), Some(60));
         assert_eq!(store.mailbox_slot(&[1; 16], 1).unwrap(), None);
     }
 

@@ -4,14 +4,15 @@
 //!
 //! What differs from SQLite in a file:
 //!
-//! - **Transactions.** `BEGIN`, `COMMIT` and `ROLLBACK` are not allowed there. The host runs each
-//!   event of the relay in one `transactionSync`. A rollback is noted here
-//!   ([`take_rolled_back`]), and the host then throws, which undoes every write of the event.
+//! - **Transactions.** `BEGIN`, `COMMIT` and `ROLLBACK` are not allowed there: a transaction is a
+//!   function given to `transactionSync`, here [`Connection::transaction`].
 //! - **Durability.** The platform holds back what an object sends until its writes are on disk, so
 //!   every commit waits, also those for which the store asks less.
 //! - **Pragmas.** `application_id` and `user_version` are kept in a table. `recursive_triggers`
 //!   is set, since the store's sums need it. The others are the platform's own business.
-//! - **Numbers** cross as JavaScript numbers. One past 2^53 is an error, never rounded.
+//! - **Numbers** cross as JavaScript numbers, exact to 2^53. A larger one goes in as text, which a
+//!   column of integers keeps exactly; read as a number it is an error, never rounded, so a query
+//!   that may give one casts it to text.
 //!
 //! On targets other than `wasm32-unknown-unknown` the crate is empty.
 
@@ -31,9 +32,19 @@ use wasm_bindgen::prelude::*;
 
 #[wasm_bindgen]
 extern "C" {
-    /// `ctx.storage.sql`.
+    /// `ctx.storage`.
     #[derive(Clone)]
-    pub type SqlStorage;
+    pub type DurableStorage;
+    #[wasm_bindgen(method, getter)]
+    fn sql(this: &DurableStorage) -> SqlStorage;
+    #[wasm_bindgen(method, catch, js_name = transactionSync)]
+    fn transaction_sync(
+        this: &DurableStorage,
+        work: &mut dyn FnMut() -> std::result::Result<JsValue, JsValue>,
+    ) -> std::result::Result<JsValue, JsValue>;
+
+    #[derive(Clone)]
+    type SqlStorage;
     #[wasm_bindgen(method, catch, variadic)]
     fn exec(
         this: &SqlStorage,
@@ -61,14 +72,7 @@ extern "C" {
 }
 
 thread_local! {
-    static ROLLED_BACK: Cell<bool> = const { Cell::new(false) };
     static ROWS: Cell<(f64, f64)> = const { Cell::new((0.0, 0.0)) };
-}
-
-/// Whether a transaction was rolled back since the last call.
-#[must_use]
-pub fn take_rolled_back() -> bool {
-    ROLLED_BACK.replace(false)
 }
 
 /// The rows read and written since the last call, as Cloudflare bills them.
@@ -113,12 +117,12 @@ fn blob(bytes: &[u8]) -> JsValue {
     Uint8Array::from(bytes).buffer().into()
 }
 const EXACT: i64 = 1 << 53;
-fn whole(value: i64) -> Result<JsValue> {
-    if value.abs() > EXACT {
-        return Err(Error::Host(format!("{value} is past 2^53")));
+fn whole(value: i64) -> JsValue {
+    if value.unsigned_abs() > EXACT.unsigned_abs() {
+        return JsValue::from_str(&value.to_string());
     }
     #[allow(clippy::cast_precision_loss)]
-    Ok(JsValue::from_f64(value as f64))
+    JsValue::from_f64(value as f64)
 }
 impl ToSql for [u8] {
     fn to_js(&self) -> Result<JsValue> {
@@ -147,13 +151,15 @@ impl ToSql for String {
 }
 impl ToSql for bool {
     fn to_js(&self) -> Result<JsValue> {
-        whole(i64::from(*self))
+        Ok(whole(i64::from(*self)))
     }
 }
 macro_rules! whole_in {
     ($($t:ty),*) => {$(impl ToSql for $t {
         fn to_js(&self) -> Result<JsValue> {
-            whole(i64::try_from(*self).map_err(|e| Error::Host(e.to_string()))?)
+            Ok(whole(
+                i64::try_from(*self).map_err(|e| Error::Host(e.to_string()))?,
+            ))
         }
     })*};
 }
@@ -368,40 +374,53 @@ impl PragmaValue for i64 {
     }
 }
 
+/// How many tables and the like the file holds: the store asks it to tell a new file. The platform's
+/// own are not counted.
+pub const COUNT_TABLES: &str = "SELECT COUNT(*) FROM sqlite_schema";
+
 #[derive(Clone)]
 pub struct Connection {
+    storage: DurableStorage,
     sql: SqlStorage,
     /// Keeps it off other threads, as rusqlite's is not shared either.
     _here: Rc<()>,
 }
 impl Connection {
-    /// A key of 32 bytes that the object keeps: `fresh` the first time.
-    ///
-    /// # Errors
-    ///
-    /// The platform's error.
-    pub fn kept_key(&self, fresh: &[u8; 32]) -> Result<[u8; 32]> {
-        self.run("CREATE TABLE IF NOT EXISTS cairndb_key (key BLOB NOT NULL)")?;
-        let kept = self
-            .prepare("SELECT key FROM cairndb_key")?
-            .query_row([] as [&dyn ToSql; 0], |row| row.get(0))
-            .optional()?;
-        if let Some(key) = kept {
-            return Ok(key);
-        }
-        self.prepare("INSERT INTO cairndb_key VALUES (?1)")?
-            .execute([fresh])?;
-        Ok(*fresh)
-    }
-
-    /// The database of the object whose `ctx.storage.sql` is `sql`.
+    /// The database of the object whose `ctx.storage` is `storage`.
     #[must_use]
-    pub fn of_object(sql: SqlStorage) -> Self {
+    pub fn of_object(storage: DurableStorage) -> Self {
         Self {
-            sql,
+            sql: storage.sql(),
+            storage,
             _here: Rc::new(()),
         }
     }
+
+    /// Runs `work` in one transaction, inside the one open now if there is one: its writes are
+    /// kept if it returns true.
+    pub fn transaction(&self, work: &mut dyn FnMut() -> bool) -> Result<()> {
+        // `None` until `work` has returned.
+        let mut kept = None;
+        let mut started = false;
+        let done = self.storage.transaction_sync(&mut || {
+            started = true;
+            let keep = work();
+            kept = Some(keep);
+            if keep {
+                Ok(JsValue::UNDEFINED)
+            } else {
+                // Thrown, which is how the platform is told to undo the writes.
+                Err(JsValue::NULL)
+            }
+        });
+        match (done, kept) {
+            (Ok(_), _) | (Err(_), Some(false)) => Ok(()),
+            // `work` failed as a fault of the code does: its memory cannot be trusted.
+            (Err(fault), None) if started => wasm_bindgen::throw_val(fault),
+            (Err(error), _) => Err(host(error)),
+        }
+    }
+
     fn run(&self, text: &str) -> Result<()> {
         let cursor = self.sql.exec(text, &Array::new()).map_err(host)?;
         count(&cursor);
@@ -422,18 +441,17 @@ impl Connection {
                     "INSERT OR REPLACE INTO cairndb_pragmas VALUES ('{name}', {number})"
                 ))
             }
-            _ => Ok(()),
+            // The platform's own business.
+            (
+                "locking_mode" | "foreign_keys" | "journal_mode" | "synchronous"
+                | "journal_size_limit",
+                _,
+            ) => Ok(()),
+            _ => Err(Error::InvalidParameterName(name.to_owned())),
         }
     }
     pub fn execute_batch(&self, text: &str) -> Result<()> {
-        match text.trim().trim_end_matches(';') {
-            "BEGIN IMMEDIATE" | "COMMIT" => Ok(()),
-            "ROLLBACK" => {
-                ROLLED_BACK.set(true);
-                Ok(())
-            }
-            _ => self.run(text),
-        }
+        self.run(text)
     }
     pub fn prepare(&self, text: &str) -> Result<Statement> {
         Ok(Statement {
@@ -450,13 +468,16 @@ impl Connection {
         params: P,
         f: F,
     ) -> Result<T> {
-        if text == "SELECT COUNT(*) FROM sqlite_schema" {
+        if text == COUNT_TABLES {
             // Without the platform's own tables.
             let text =
                 "SELECT COUNT(*) FROM sqlite_schema WHERE name NOT LIKE '\\_cf\\_%' ESCAPE '\\'";
             return self.prepare(text)?.query_row(params, f);
         }
         if let Some(name) = text.strip_prefix("PRAGMA ") {
+            if !matches!(name, "application_id" | "user_version") {
+                return Err(Error::InvalidParameterName(name.to_owned()));
+            }
             let made = "SELECT 1 FROM sqlite_schema WHERE name = 'cairndb_pragmas'";
             let value = if self.prepare(made)?.exists([] as [&dyn ToSql; 0])? {
                 self.prepare("SELECT value FROM cairndb_pragmas WHERE name = ?1")?
@@ -465,7 +486,7 @@ impl Connection {
             } else {
                 None
             };
-            return f(&Row(Array::of1(&whole(value.unwrap_or(0))?)));
+            return f(&Row(Array::of1(&whole(value.unwrap_or(0)))));
         }
         self.prepare(text)?.query_row(params, f)
     }

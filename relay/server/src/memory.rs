@@ -689,6 +689,10 @@ impl RelayStore for MemoryStore {
         Ok(())
     }
 
+    fn oldest_mailbox(&self) -> Result<Option<u64>, Infallible> {
+        Ok(self.mailboxes.values().map(|(created, _)| *created).min())
+    }
+
     fn delete_mailboxes_until(&mut self, time: u64) -> Result<(), Infallible> {
         self.mailboxes.retain(|_, (created, _)| *created > time);
         Ok(())
