@@ -7,7 +7,7 @@ description: Run the relay that a person's devices sync through, with Docker and
 
 A **relay** is the server that devices [sync](sync.md) through. Each device sends its changes to it, sealed so that only the database's devices can read them, and fetches the changes of the others. You run it yourself: one program, `cairndb-relay`, that keeps everything in one SQLite file. Attachment files can go to [object storage](relay/object-storage.md) instead.
 
-To try sync on your own computer, follow [Sync two devices](sync/first-sync.md#1-start-a-relay) instead: there, one command is enough. This page puts a relay on the internet.
+To try sync on your own computer, follow [Sync two devices](sync/first-sync.md#1-start-a-relay) instead: there, one command is enough. This page puts a relay on the internet, on a server of yours. Without a server, you can [run it on Cloudflare](relay/cloudflare.md) with one command.
 
 ![Devices reach a proxy over HTTPS. The proxy holds the certificate and passes requests over HTTP to the relay, which keeps one file. Only the proxy is open to the internet.](img/relay-setup.svg)
 
@@ -102,6 +102,7 @@ A relay that misbehaves can refuse service, lose or delete data, or hold back ch
 
 ## Learn more
 
+- [Run a relay on Cloudflare](relay/cloudflare.md): without a server to look after.
 - [Operate a relay](relay/operate.md): backups, upgrades, quotas and what it deletes.
 - [Limit what an account stores](relay/accounts.md): for an app with users, such as paid storage.
 - [Keep files in object storage](relay/object-storage.md): such as Amazon S3 or Cloudflare R2.

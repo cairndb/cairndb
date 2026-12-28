@@ -4,7 +4,7 @@ The steps to publish a release of CairnDB, in order, for maintainers. Each step 
 
 A version published on npm cannot be replaced, and its number cannot be used again. So everything that can be checked is checked before step 6.
 
-What a release publishes: the npm packages `cairndb` and `@cairndb/react`, a Git tag and a GitHub release. The Rust crates (`publish = false` in `Cargo.toml`) and the relay are built from the repository.
+What a release publishes: the npm packages `cairndb`, `@cairndb/react` and `@cairndb/relay-cloudflare`, a Git tag and a GitHub release. The Rust crates (`publish = false` in `Cargo.toml`) and the relay's program are built from the repository.
 
 ## Before the first release
 
@@ -23,7 +23,7 @@ The documentation site is not part of a release: the workflow [`site.yml`](.gith
 
 Before: every change meant for the release is merged into `main`, and no known problem that blocks the release is open.
 
-1. Choose the version (section 8 of [CONTRIBUTING.md](CONTRIBUTING.md#8-changelog-and-releases)). It is the same for every crate and package ([ADR 0004](decisions/0004-one-version.md)). If it changes, change it in `Cargo.toml` (`version`, and the versions of the workspace crates below it), `bindings/js/package.json`, `VERSION` in `bindings/js/src/index.ts`, and `integrations/react/package.json` (`version`, and `cairndb` in `peerDependencies`). Then run `cargo check --workspace` and `pnpm install`, which update the lock files.
+1. Choose the version (section 8 of [CONTRIBUTING.md](CONTRIBUTING.md#8-changelog-and-releases)). It is the same for every crate and package ([ADR 0004](decisions/0004-one-version.md)). If it changes, change it in `Cargo.toml` (`version`, and the versions of the workspace crates below it), `bindings/js/package.json`, `VERSION` in `bindings/js/src/index.ts`, `integrations/react/package.json` (`version`, and `cairndb` in `peerDependencies`), and `relay/server/cloudflare/package.json`. Then run `cargo check --workspace` and `pnpm install`, which update the lock files.
 2. Start a branch for the release, from `main`.
 
 ## 2. Write the release down
@@ -36,8 +36,8 @@ Before: every change meant for the release is merged into `main`, and no known p
    git grep -n -i -E "not (yet )?(published|released|on npm)|not published|once it is|until it is|until then|to be set before" -- "*.md"
    ```
 
-   The two package READMEs matter most: npm shows the text that was published, and it changes only with the next version.
-4. Run `node scripts/third-party-notices.ts` and commit the file if it changed.
+   The package READMEs matter most: npm shows the text that was published, and it changes only with the next version.
+4. Run `node scripts/third-party-notices.ts` and commit the files that changed.
 5. Merge the branch as any pull request. The commit on `main` is the **release commit**: every step below uses it, with nothing changed.
 
 ## 3. Check the release commit
@@ -47,7 +47,7 @@ Before: `main` is checked out at the release commit, level with GitHub (`git fet
 1. `PACKED_INSTALL=1 bash scripts/check.sh` ends with `all checks passed`, and lists no skipped check. (It runs WebKit only on Linux: the CI run below covers it.)
 2. CI, run by hand on the release commit with `systems: all`, passes.
 3. Long checks, run by hand on the same commit, passes.
-4. `pnpm --filter cairndb --filter @cairndb/react audit --prod` finds no known fault in the packages that ours install in an app. It asks the npm registry.
+4. `pnpm --filter cairndb --filter @cairndb/react --filter @cairndb/relay-cloudflare audit --prod` finds no known fault in the packages that ours install in an app. It asks the npm registry.
 
 Stay on `main` until step 6 is done: pnpm refuses to publish from a commit that is not on a branch, or when `main` is behind GitHub. If `main` moves on meanwhile, start again from step 1 with the new commit.
 
@@ -62,6 +62,7 @@ pnpm install --frozen-lockfile
 pnpm --filter cairndb run build:wasm
 pnpm --filter cairndb run build
 pnpm --filter @cairndb/react run build
+pnpm --filter @cairndb/relay-cloudflare run build:worker
 ```
 
 ## 5. Look at what will be published
@@ -69,9 +70,10 @@ pnpm --filter @cairndb/react run build
 ```sh
 pnpm --filter cairndb publish --tag alpha --dry-run --json
 pnpm --filter @cairndb/react publish --tag alpha --dry-run --json
+pnpm --filter @cairndb/relay-cloudflare publish --tag alpha --dry-run --json
 ```
 
-Check in the output of both the version and the files: `package.json`, `dist`, both licence files, the README, and for `cairndb` also `THIRD-PARTY-NOTICES.txt` and four files in `dist/wasm/` (two builds, each a `.js` and a `.wasm`). Nothing else. The output does not show the tag or the access: read the tag in the command, and check that `publishConfig` in each `package.json` has `"access": "public"`.
+Check in the output of each the version and the files: `package.json`, `dist`, both licence files, the README, and for `cairndb` also `THIRD-PARTY-NOTICES.txt` and four files in `dist/wasm/` (two builds, each a `.js` and a `.wasm`). `@cairndb/relay-cloudflare` has `setup`, `worker` with two files in `worker/pkg/`, and its own `THIRD-PARTY-NOTICES.txt` in place of `dist`. Nothing else. The output does not show the tag or the access: read the tag in the command, and check that `publishConfig` in each `package.json` has `"access": "public"`.
 
 ## 6. Publish to npm
 
@@ -83,6 +85,7 @@ Before: steps 3 to 5 passed, `git status` shows nothing, and a maintainer says y
 npm login
 pnpm --filter cairndb publish --tag alpha
 pnpm --filter @cairndb/react publish --tag alpha
+pnpm --filter @cairndb/relay-cloudflare publish --tag alpha
 ```
 
 `--tag alpha` makes `npm install cairndb@alpha` find it. See what the tags say with `npm dist-tag ls cairndb`: npm also points `latest` at the first version of a new package, so until a stable version exists, `npm install cairndb` gives the alpha too.
@@ -101,7 +104,16 @@ npm pkg set type=module
 npm install cairndb@alpha @cairndb/react@alpha react
 ```
 
-Look at both packages' pages on npm: the README shows, and its links work.
+Then set up a relay's folder, and bundle it without deploying:
+
+```sh
+npx @cairndb/relay-cloudflare@alpha setup shop-relay --no-deploy
+cd shop-relay
+npm install
+npm run deploy -- --dry-run
+```
+
+Look at the packages' pages on npm: the README shows, and its links work.
 
 ## 8. Tag and announce
 
@@ -113,4 +125,4 @@ Before: step 7 passed.
 ## If something is wrong
 
 - **Before step 6:** fix it on `main` and start again from step 1. Nothing is on npm.
-- **After step 6:** publish a fixed version with the next number, then mark the broken one: `npm deprecate cairndb@<version> "<what is wrong; use this version instead>"`. Do the same for `@cairndb/react`. For a security problem, follow [SECURITY.md](SECURITY.md) as well.
+- **After step 6:** publish a fixed version with the next number, then mark the broken one: `npm deprecate cairndb@<version> "<what is wrong; use this version instead>"`. Do the same for the other two packages. For a security problem, follow [SECURITY.md](SECURITY.md) as well.
