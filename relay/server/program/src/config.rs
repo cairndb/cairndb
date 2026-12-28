@@ -54,7 +54,8 @@ pub struct Config {
     /// (loopback) by default.
     pub(crate) trusted_proxies: Vec<Network>,
     /// The most connections open at once (`CAIRNDB_RELAY_MAX_CONNECTIONS`, 10,000 by
-    /// default): past it, the relay accepts no more until one closes. Keep it well under the
+    /// default): past it, until one closes, the relay answers its health check and refuses
+    /// everything else, on 16 connections more. Keep it well under the
     /// process's limit of open files. Each WebSocket may hold about 0.5 MiB outside
     /// [`Config::buffer_bytes`] before a login, and about 12 MiB after one, 25 MiB at worst.
     pub max_connections: usize,

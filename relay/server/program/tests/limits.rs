@@ -6,7 +6,7 @@ mod common;
 
 use std::io::{Read, Write};
 use std::net::TcpStream;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use tungstenite::Message;
 use tungstenite::stream::MaybeTlsStream;
@@ -15,7 +15,8 @@ use common::batches::*;
 use common::*;
 
 /// Connections are limited, overall and per client address: past the overall limit the relay
-/// accepts no more until one closes; past 32 from one address it closes the newcomer at once.
+/// answers only its health check, for 2 seconds at most, until one closes; past 32 from one
+/// address it closes the newcomer at once.
 #[test]
 fn connections_are_limited_overall_and_per_address() {
     let folder = Folder::new("connections");
@@ -54,7 +55,7 @@ fn connections_are_limited_overall_and_per_address() {
     );
     drop((held, again));
 
-    // The overall limit, from a relay that allows two at once: the third waits to be accepted.
+    // The overall limit, from a relay that allows two at once.
     let port = free_port();
     let _small = RelayProcess::start_with(
         port,
@@ -64,19 +65,41 @@ fn connections_are_limited_overall_and_per_address() {
     let mut first = TcpStream::connect(("127.0.0.1", port)).unwrap();
     let mut second = TcpStream::connect(("127.0.0.1", port)).unwrap();
     assert!(answers(&mut first, 10_000) && answers(&mut second, 10_000));
+    let answer = |request: &str| {
+        let mut stream = TcpStream::connect(("127.0.0.1", port)).unwrap();
+        stream
+            .set_read_timeout(Some(Duration::from_secs(10)))
+            .unwrap();
+        stream.write_all(request.as_bytes()).unwrap();
+        let mut answer = Vec::new();
+        // The answer ends with the connection.
+        let _ = stream.read_to_end(&mut answer);
+        String::from_utf8_lossy(&answer).into_owned()
+    };
+    for _ in 0..40 {
+        let healthy = answer(health);
+        assert!(healthy.starts_with("HTTP/1.1 200") && healthy.ends_with("ok"));
+    }
+    let refused = answer("GET /v1/blobs/00/00 HTTP/1.1\r\nHost: x\r\n\r\n");
+    assert!(refused.starts_with("HTTP/1.1 503"), "{refused}");
+    // Clients that say nothing hold the health check up for 2 seconds, not for good, and are
+    // not counted once one of the two closes.
+    let opened = Instant::now();
+    let silent: Vec<_> = (0..16)
+        .map(|_| TcpStream::connect(("127.0.0.1", port)).unwrap())
+        .collect();
+    assert!(answer(health).ends_with("ok"));
+    let waited = opened.elapsed();
+    assert!(
+        (Duration::from_millis(1_500)..Duration::from_secs(5)).contains(&waited),
+        "{waited:?}"
+    );
+    drop((first, silent));
+    std::thread::sleep(Duration::from_millis(300));
     let mut third = TcpStream::connect(("127.0.0.1", port)).unwrap();
     assert!(
-        !answers(&mut third, 1_000),
-        "not accepted while two are open"
-    );
-    drop(first);
-    let mut buffer = [0; 256];
-    third
-        .set_read_timeout(Some(Duration::from_secs(10)))
-        .unwrap();
-    assert!(
-        matches!(third.read(&mut buffer), Ok(n) if n > 0),
-        "accepted once one closed"
+        answers(&mut third, 10_000) && answers(&mut third, 10_000),
+        "served as any other once one closed"
     );
 }
 
@@ -120,10 +143,11 @@ fn websockets_count_in_both_connection_limits() {
     );
     std::thread::sleep(Duration::from_millis(300));
     let mut open: Vec<_> = (0..2).map(|_| connect(port).expect("open")).collect();
-    assert!(!answers(port, 1_000), "not accepted while two are open");
+    assert!(connect(port).is_none(), "refused while two are open");
+    assert!(answers(port, 1_000), "but the health check is answered");
     drop(open.pop());
     std::thread::sleep(Duration::from_millis(300));
-    assert!(answers(port, 10_000), "accepted once one closed");
+    assert!(connect(port).is_some(), "served once one closed");
 }
 
 /// Requests are counted per client address, which is read from the header only on a
@@ -308,8 +332,6 @@ fn a_large_message_before_a_login_is_refused_before_it_is_all_read() {
 /// first, every one of its requests has its batches, in order: none was refused or lost.
 #[test]
 fn replies_not_read_do_not_hold_up_other_clients() {
-    use std::time::Instant;
-
     use cairndb_sync::protocol::{Body as Wire, Message as WireMessage};
 
     const FETCHES: u32 = 100;
@@ -378,8 +400,6 @@ fn replies_not_read_do_not_hold_up_other_clients() {
 /// time.
 #[test]
 fn replies_not_read_at_one_address_leave_memory_for_another() {
-    use std::time::Instant;
-
     use cairndb_sync::protocol::Body as Wire;
     use tungstenite::client::IntoClientRequest;
 

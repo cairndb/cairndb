@@ -5,14 +5,15 @@
 //!
 //! HTTP is plain: TLS is ended in front of the relay, by a proxy or the host's load balancer
 //! (the crate's README). Before a request reaches the relay's thread, the program's own limits
-//! apply: connections open at once, overall and per client address (`limits`), requests a
-//! second per address, the memory for bytes in flight (blob transfers apart from WebSocket
-//! messages, and those from large replies), and time limits on reading a request's
+//! apply: connections open at once, overall (`at_limit`) and per client address (`limits`),
+//! requests a second per address, the memory for bytes in flight (blob transfers apart from
+//! WebSocket messages, and those from large replies), and time limits on reading a request's
 //! headers (10 seconds) and on writing an answer (`write_deadline`, a minute), and the bytes a
 //! WebSocket reads before a login (`read_limit`). Requests from web pages are let through from
 //! the relay's own origin and the origins the operator lists (`cors`).
 
 mod accounts;
+mod at_limit;
 mod blobs;
 pub(crate) mod cors;
 mod limits;
@@ -43,6 +44,7 @@ use crate::config::Config;
 use crate::keys::AccountKeys;
 use crate::network::Network;
 use crate::object_storage::ObjectStorage;
+use at_limit::Place;
 use blobs::MovedBlobs;
 use limits::{AddressSlot, Addresses, Rates, Transfers};
 
@@ -191,9 +193,10 @@ async fn accept(
     shared: &Arc<Shared>,
     open: &Arc<Semaphore>,
 ) {
+    let past = at_limit::places();
     loop {
-        // At most `max_connections` at once: the next is accepted when one closes.
-        let Ok(place) = open.clone().acquire_owned().await else {
+        // At most `max_connections` at once, and a few more for the health check.
+        let Some(place) = at_limit::next_place(open, &past).await else {
             return;
         };
         // An error here is passing, such as running out of file handles: the relay keeps
@@ -204,6 +207,17 @@ async fn accept(
                 eprintln!("cairndb-relay: accepting a connection: {error}");
                 tokio::time::sleep(ACCEPT_RETRY).await;
                 continue;
+            }
+        };
+        let place = match place {
+            Place::Within(place) => place,
+            // One may have closed since the relay began to wait for this connection.
+            Place::Past(past) => {
+                let Ok(place) = open.clone().try_acquire_owned() else {
+                    at_limit::serve(stream, shared.clone(), past);
+                    continue;
+                };
+                place
             }
         };
         // A connection from a proxy carries many clients: they count by the address it gives.

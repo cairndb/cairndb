@@ -11,7 +11,7 @@ What you do with a [relay](../relay.md) once it runs. The commands name the cont
 
 ## Check that it is up
 
-`GET /v1/health` answers `ok`. The Docker image checks this itself every 30 seconds, so `docker ps` shows `healthy`.
+`GET /v1/health` answers `ok`, also when as many devices are connected as the relay allows. The Docker image checks this itself every 30 seconds, so `docker ps` shows `healthy`.
 
 ## Back up the store
 
