@@ -303,12 +303,12 @@ dependencies = [
  "cairndb-core",
  "cairndb-crypto",
  "cairndb-relay",
+ "cairndb-relay-sqlite",
  "cairndb-sync",
  "hmac",
  "http-body-util",
  "hyper",
  "hyper-util",
- "rusqlite",
  "rustls",
  "rustls-native-certs",
  "serde_json",
@@ -318,6 +318,17 @@ dependencies = [
  "tungstenite",
  "ureq",
  "zeroize",
+]
+
+[[package]]
+name = "cairndb-relay-sqlite"
+version = "0.1.0-alpha.1"
+dependencies = [
+ "cairndb-crypto",
+ "cairndb-relay",
+ "cairndb-sync",
+ "rusqlite",
+ "sha2",
 ]
 
 [[package]]

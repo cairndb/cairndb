@@ -43,7 +43,7 @@ use rusqlite::{Connection, OptionalExtension, params};
 use sha2::{Digest, Sha256};
 
 /// The relay's store in a SQLite file.
-pub(crate) struct SqliteStore {
+pub struct SqliteStore {
     db: Connection,
     /// Whether commits do not wait for the disk now: in a transaction of sessions.
     relaxed: bool,
@@ -228,7 +228,7 @@ impl SqliteStore {
     /// # Errors
     ///
     /// SQLite's error: the file cannot be opened or created, or another process holds it.
-    pub(crate) fn open(path: &Path) -> rusqlite::Result<Self> {
+    pub fn open(path: &Path) -> rusqlite::Result<Self> {
         let db = Connection::open(path)?;
         // Another process holding the store is an error at once, not after a wait.
         db.busy_timeout(std::time::Duration::ZERO)?;
@@ -323,7 +323,11 @@ impl SqliteStore {
     }
 
     /// Whether an object storage holds any blob's bytes: the relay then needs it.
-    pub(crate) fn any_moved(&self) -> rusqlite::Result<bool> {
+    ///
+    /// # Errors
+    ///
+    /// SQLite's error: the file cannot be read.
+    pub fn any_moved(&self) -> rusqlite::Result<bool> {
         objects::any_moved(&self.db)
     }
 }

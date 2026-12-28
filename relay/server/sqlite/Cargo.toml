@@ -1,0 +1,21 @@
+[package]
+name = "cairndb-relay-sqlite"
+description = "The store of CairnDB's relay in SQLite."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[dependencies]
+cairndb-relay.workspace = true
+cairndb-sync.workspace = true
+rusqlite = { workspace = true, features = ["bundled", "fallible_uint"] }
+sha2.workspace = true
+
+[dev-dependencies]
+cairndb-crypto = { workspace = true, features = ["os-random"] }
+
+[lints]
+workspace = true

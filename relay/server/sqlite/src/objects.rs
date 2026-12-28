@@ -150,7 +150,7 @@ mod tests {
 
     use cairndb_relay::{BlobInfo, BlobMove, DatabaseRecord, Relay, RelayStore, Settings};
 
-    use super::super::SqliteStore;
+    use crate::SqliteStore;
 
     const ONE: [u8; 16] = [1; 16];
     const TWO: [u8; 16] = [2; 16];

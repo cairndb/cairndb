@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["crates/*", "relay/server", "relay/server/program"]
+members = ["crates/*", "relay/server", "relay/server/sqlite", "relay/server/program"]
 
 [workspace.package]
 version = "0.1.0-alpha.1"
@@ -17,6 +17,7 @@ cairndb = { path = "crates/cairndb", version = "=0.1.0-alpha.1" }
 cairndb-crypto = { path = "crates/cairndb-crypto", version = "=0.1.0-alpha.1" }
 cairndb-sync = { path = "crates/cairndb-sync", version = "=0.1.0-alpha.1" }
 cairndb-relay = { path = "relay/server", version = "=0.1.0-alpha.1" }
+cairndb-relay-sqlite = { path = "relay/server/sqlite", version = "=0.1.0-alpha.1" }
 # SQLite with its C source compiled in, the same pinned version on every platform. On
 # wasm32-unknown-unknown it builds through sqlite-wasm-rs, which must stay on 0.6.x with
 # rusqlite 0.43; upgrade the two together.
