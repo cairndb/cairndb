@@ -108,12 +108,13 @@ What this device writes while a removal or a reset waits is stored as always, an
 
 ### Changes that were left out
 
-The notice `batchesLeftOut` says that a removal or a reset left out changes which a device wrote. The other devices do not show them. It has two fields: `device`, the device that wrote them, and `batches`, how many groups of changes. One group can hold many changes.
+The notice `batchesLeftOut` says that changes which a device wrote were left out, mostly by a removal or a reset. The other devices do not show them. It has two fields: `device`, the device that wrote them, and `batches`, how many groups of changes. One group can hold many changes.
 
-There are two reasons for it:
+There are three reasons for it:
 
 - **They did not arrive in time.** The device that made the removal or the reset did not have them, and went on without them.
 - **They were written before this device's files were copied or restored**, and the old entry in the list was removed before they were sent, by another device or while it was not clear that no other copy has them. This device cannot tell whether another copy sends them too. If it sent them again, a counter could count them twice.
+- **The relay lost earlier changes of this device, and has others in their place.** The changes that waited behind them cannot go there any more. Some may have reached other devices before the loss, so this device does not send them again.
 
 There can be several such notices for one device: add up their `batches`. In rare cases the app is told of the same groups again after a restart.
 
