@@ -17,6 +17,7 @@
 //! - `recovery`: a device that adds itself with the recovery words (7.3).
 //! - `refused_batches`: own batches the relay has no room for, sent again later (7.5).
 //! - `refused_grants`: grants the relay has no room for, sent again later (7.5).
+//! - `lacking_entries`: the entries that the relay lacks, in an order it takes them (7.5).
 //! - `relay_losses`: what the relay had and no longer has (7.5).
 //! - `reset_cutoffs`: the cut-offs a reset names, and how it proves them (7.8 step 4).
 //! - `room_wait`: the wait before what the relay had no room for goes again (7.5).
@@ -26,6 +27,7 @@
 
 mod admission;
 mod change;
+mod lacking_entries;
 mod left_ids;
 mod lifecycle;
 mod own_in_snapshot;
@@ -71,13 +73,14 @@ use crate::keys::EpochKeys;
 pub use admission::AdmissionValue;
 use admission::{Admission, AskPace};
 use change::Change;
+use lacking_entries::LackingEntries;
 pub use left_ids::LeftId;
 use lifecycle::Lifecycle;
 use receive::{Pending, WaitingBatch};
 use recovery::Recovery;
 use refused_batches::RefusedBatches;
 use refused_grants::RefusedGrants;
-use relay_losses::RelayLosses;
+use relay_losses::{RELAY_LOST_DATA, RELAY_LOST_REMOVAL, RelayLosses};
 use report::Reports;
 use send::{Look, OwnBatch};
 use snapshot::Snapshots;
@@ -97,10 +100,6 @@ const CUTOFF_BELOW_SNAPSHOT: &str = "cutoffBelowSnapshot";
 /// "When"): the snapshot would be too large, or this device reported work that was set aside
 /// since.
 const SNAPSHOT_HELD_BACK: &str = "snapshotHeldBack";
-
-/// The status error of a device that holds what the relay had and lost, as after an older backup
-/// was put back (7.5, "A relay that lost data"): batches, or entries that it does not take again.
-const RELAY_LOST_DATA: &str = "relayLostData";
 
 /// What a database needs to be created and synced for the first time (7.2).
 #[derive(Debug)]
@@ -384,6 +383,7 @@ pub struct DatabaseSync {
     /// How often in a row the relay answered `unknownParent`, though the entries it lacks went.
     parents_asked: u32,
     losses: RelayLosses,
+    lacking: LackingEntries,
     /// The cut-offs whose batch was found held under another hash, already reported (6.6).
     splits_noticed: BTreeSet<(DeviceId, u64)>,
     create: Option<Body>,
@@ -795,6 +795,7 @@ impl DatabaseSync {
             passed_on: BTreeSet::new(),
             parents_asked: 0,
             losses: RelayLosses::default(),
+            lacking: LackingEntries::default(),
             splits_noticed: BTreeSet::new(),
             create: None,
             admission: Admission::default(),
@@ -1624,6 +1625,7 @@ impl DatabaseSync {
             && now >= self.append_after
         {
             self.append_after = 0;
+            self.lost_removals_go_first();
             return Some(self.append_request());
         }
         if self.entries_due {
@@ -1903,7 +1905,7 @@ impl DatabaseSync {
             Session::Open
                 if !self.unacked.is_empty()
                     || self.relay_lost_own_batches()
-                    || self.lost_entries_wait() =>
+                    || self.lost_entries_error().is_some() =>
             {
                 State::Waiting
             }
@@ -1940,32 +1942,13 @@ impl DatabaseSync {
                 }
             })
             .collect();
-        let lost_entries = self.lost_entries_wait();
-        // It comes from the entries that the relay lost.
-        let error = self
-            .error
-            .filter(|error| !(lost_entries && error.code == Some(ErrorCode::UnknownEpoch)));
-        let own_error = if self.starts_above_a_cutoff() {
-            Some(CUTOFF_BELOW_SNAPSHOT)
-        } else if self.keeps_a_snapshot_back() {
-            Some(SNAPSHOT_HELD_BACK)
-        } else {
-            let lost = self.losses.any_batches() || lost_entries;
-            (lost && self.session == Session::Open).then_some(RELAY_LOST_DATA)
-        };
-        let own_error = own_error.map(|name| StatusError {
-            name,
-            code: None,
-            retry_at: None,
-        });
         Status {
             state,
             pending_up: self.pending_up(),
             pending_down: self.pending_down(),
             waiting_for: self.waiting_for(),
             last_exchange: self.last_exchange,
-            // The person must act on the device's own error; what waits for room goes by itself.
-            error: error.or(own_error).or_else(|| self.room_error()),
+            error: self.shown_error(),
             notices: self.shown_notices(),
             devices,
             pending_entries: self.outbox_entries.len(),
@@ -1974,6 +1957,45 @@ impl DatabaseSync {
             snapshot: self.current_snapshot(),
             pending_attachments: PendingAttachments::default(),
         }
+    }
+
+    /// The error for the status: the device's own, which the person must act on, before what waits
+    /// for room and goes by itself.
+    fn shown_error(&self) -> Option<StatusError> {
+        let lost_entries = self
+            .lost_entries_error()
+            .filter(|_| self.session == Session::Open);
+        // These come from the entries that the relay lost.
+        let is_of_lost_entries = |error: &StatusError| {
+            matches!(
+                error.code,
+                Some(ErrorCode::UnknownEpoch | ErrorCode::UnknownParent)
+            )
+        };
+        let error = self
+            .error
+            .filter(|error| lost_entries.is_none() || !is_of_lost_entries(error));
+        let own_error = if self.starts_above_a_cutoff() {
+            Some(CUTOFF_BELOW_SNAPSHOT)
+        } else if self.keeps_a_snapshot_back() {
+            Some(SNAPSHOT_HELD_BACK)
+        } else {
+            let lost_batches = self.session == Session::Open && self.relay_lost_batches();
+            lost_entries.or(lost_batches.then_some(RELAY_LOST_DATA))
+        };
+        let to_error = |name| StatusError {
+            name,
+            code: None,
+            retry_at: None,
+        };
+        // Before every other error: a device that the person removed may be let in.
+        let lost_removal = lost_entries.filter(|name| *name == RELAY_LOST_REMOVAL);
+        let own_error = own_error.map(to_error);
+        lost_removal
+            .map(to_error)
+            .or(error)
+            .or(own_error)
+            .or_else(|| self.room_error())
     }
 
     /// The device ids the device list binds to this device's keys: those its `create` names, or

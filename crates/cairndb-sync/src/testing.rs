@@ -240,7 +240,13 @@ impl World {
         Key::from_bytes([u8::try_from(epoch).unwrap(); 32])
     }
 
-    fn sign(&self, signer: &PrivateKeys, number: u64, parents: &[&Entry], kind: Kind) -> Entry {
+    pub(crate) fn sign(
+        &self,
+        signer: &PrivateKeys,
+        number: u64,
+        parents: &[&Entry],
+        kind: Kind,
+    ) -> Entry {
         let mut parents: Vec<Hash> = parents.iter().map(|entry| entry.hash()).collect();
         parents.sort_unstable();
         let body = Body {
