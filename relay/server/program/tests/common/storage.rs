@@ -104,10 +104,20 @@ impl Storage {
 }
 
 pub fn wait_until(what: &str, done: impl Fn() -> bool) {
+    wait_every(Duration::from_millis(20), what, done);
+}
+
+/// Waits until `read`, which asks the relay for up to six downloads each time, says that they came
+/// from the storage: no faster than the relay takes requests from one address for long.
+pub fn wait_for_reads(read: impl Fn() -> bool) {
+    wait_every(Duration::from_millis(300), "read from there", read);
+}
+
+fn wait_every(pause: Duration, what: &str, done: impl Fn() -> bool) {
     let deadline = Instant::now() + Duration::from_secs(30);
     while !done() {
         assert!(Instant::now() < deadline, "never: {what}");
-        std::thread::sleep(Duration::from_millis(20));
+        std::thread::sleep(pause);
     }
 }
 
