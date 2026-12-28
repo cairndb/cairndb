@@ -6,5 +6,7 @@ The relay: a server that introduces devices to each other, holds encrypted chang
 |---|---|
 | [`server/`](server/) | The relay's logic, with no network code (crate `cairndb-relay`) |
 | [`server/program/`](server/program/) | The program that serves it, with its store in SQLite (crate `cairndb-relay-server`), and a `Dockerfile` for its image |
+| [`server/sqlite/`](server/sqlite/) | The relay's store in SQLite, which both servers use (crate `cairndb-relay-sqlite`) |
+| [`server/cloudflare/`](server/cloudflare/) | The relay as a Cloudflare Worker, without a server to look after (crate `cairndb-relay-cloudflare`) |
 
-Build the program or its image from this repository: neither is published yet. The [operator guide](../site/docs/relay.md) shows how to run it. Planned: `cloudflare/`, a version for a serverless hosting platform ([ADR 0002](../decisions/0002-repository-layout.md), [roadmap](../ROADMAP.md)).
+Build the program or its image from this repository: neither is published yet. The [operator guide](../site/docs/relay.md) shows how to run it. The relay on Cloudflare has no setup guide yet ([roadmap](../ROADMAP.md)).

@@ -5,7 +5,7 @@ Architecture decision records: one decision per file, numbered. A proposed decis
 | # | Decision | Status |
 |---|---|---|
 | [0001](0001-scope.md) | Scope: what CairnDB is for, and what it is not | accepted; amended 2026-12-10: attachments |
-| [0002](0002-repository-layout.md) | One repository for code, spec, decisions and docs | accepted; amended 2026-12-10: benchmarks, binding crates, the relay's server, integrations, attachments |
+| [0002](0002-repository-layout.md) | One repository for code, spec, decisions and docs | accepted; amended 2026-12-10: benchmarks, binding crates, the relay's server, integrations, attachments; amended 2026-12-17: the relay's program; amended 2026-12-28: the relay on Cloudflare |
 | [0003](0003-license.md) | Dual license, MIT or Apache-2.0 | accepted |
 | [0004](0004-one-version.md) | One version number for every crate and package | accepted; amended 2026-12-10: the table of format versions |
 | [0005](0005-field-merge-rules.md) | Merge rules per field; keep both values by default | accepted |

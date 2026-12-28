@@ -10,25 +10,31 @@ There is no setup guide yet: this folder has the Worker and its tests, which run
 - **Whole attachments move to R2** when the Worker has a bucket bound as `CONTENT`. Without one they stay in the store.
 - **It sleeps.** After 10 seconds without a request, Cloudflare drops the object's memory and keeps the WebSockets open. What the relay knew of each connection is kept with its socket, and taken back when the next message comes. While forgetting would let someone pass a limit, such as the logins of the last minute, the object stays awake.
 - **No client address is stored.** A limit per address counts by a label of 16 bits, made from the address with a key of the object's own. Tens of thousands of addresses share a label, so now and then two clients share a limit.
-- **Each event is one transaction.** Cloudflare sends an answer only when the writes before it are safe on disk.
+- **Each event is one transaction.** Cloudflare sends an answer only when the writes before it are safe on disk. After a fault in the relay's code the object starts again from its store, as the program does.
+- **Memory is limited.** An object has 128 MB for everything. Blob transfers have 32 MiB: at most 100 at once, 8 for an address (`CAIRNDB_RELAY_TRANSFERS_PER_ADDRESS`) and 2 for a session, each at 16 KiB a second or faster. WebSocket replies that were sent and not read have 40 MiB, of which an address may hold 13: the relay sends a `ping` after a large one, and the device's `pong` says that it was read. Past a limit a request is refused with `rateLimited`, and the device tries again; a connection that reads nothing for 5 minutes is closed.
+- **What is stored of an open connection** is listed in [`spec/sync.md`](../../../spec/sync.md) section 10.1. Cloudflare drops it when the connection closes.
 
 | Where | What |
 |---|---|
-| `src/lib.rs` | The relay as an object that JavaScript drives |
+| `src/` | The relay as an object that JavaScript drives |
 | `sqlite/` | What the store uses of `rusqlite`, over a Durable Object's SQL |
-| `worker/` | The Worker: sockets, requests, time, transactions, R2 |
+| `worker/` | The Worker: sockets, requests, time, memory, R2 |
 | `test/` | The host that runs the Worker on this computer, and the Worker's own tests |
 
 ## What differs from the program
 
 - **Admission `open`** works only on your own computer: its limit of databases a day is counted in memory, which sleep would forget. The Worker refuses to run with it at any other origin.
-- **A silent connection** is closed after 90 seconds or up to 10 minutes later, since each check is billed ([`spec/sync.md`](../../../spec/sync.md) section 4.2 allows it).
+- **`CAIRNDB_RELAY_DATABASES_PER_ADDRESS`** works only there too, for the same reason. Use `CAIRNDB_RELAY_DATABASES_PER_SUBJECT`.
+- **A silent connection** is closed after 90 seconds or up to 10 minutes later, since each check is billed ([`spec/sync.md`](../../../spec/sync.md) section 4.2 allows it). `CAIRNDB_RELAY_SILENCE_CHECK_MINUTES` sets another time.
+- **No access hook.** The app's own sign-in token is not read, and not stored.
+- **No `goodbye` when it stops.** Cloudflare ends an object without a word, for example when a new version is deployed. Devices connect again by themselves.
+- **The R2 bucket must stay.** Once attachments have moved to it, the relay refuses to run without the binding `CONTENT`.
 - **A large message** is read whole, up to Cloudflare's 32 MiB, before the relay refuses it.
-- **Limits of the network** are Cloudflare's: slow clients, bare TCP connections and memory for bytes in flight. The variables about them, the listening address, the store's file, the proxies and the S3 storage do nothing here.
+- **Limits of the network** are Cloudflare's: bare TCP connections and the time to send a request's headers. The variables about memory, the listening address, the store's file, the proxies and the S3 storage do nothing here.
 
 ## Configuration
 
-The Worker reads the program's variables by the same names: `CAIRNDB_RELAY_ORIGIN` and `CAIRNDB_RELAY_ADMISSION` are required, and [the program's list](../program/README.md#configuration) explains the others. Keys go in the secrets `CAIRNDB_RELAY_ADMISSION_KEYS` and `CAIRNDB_RELAY_ACCOUNT_KEYS`; there are no files. `CAIRNDB_RELAY_DEVICE_LIST_CACHE_BYTES` is 16 MiB by default here. A variable whose value is wrong makes every request fail with status 500, and the reason is in the Worker's log.
+The Worker reads the program's variables by the same names: `CAIRNDB_RELAY_ORIGIN` and `CAIRNDB_RELAY_ADMISSION` are required, and [the program's list](../program/README.md#configuration) explains the others. Keys go in the secrets `CAIRNDB_RELAY_ADMISSION_KEYS` and `CAIRNDB_RELAY_ACCOUNT_KEYS`; there are no files. A variable may be a text, a number or a boolean. `CAIRNDB_RELAY_ACCEPT_CLOCK=1` holds for one deletion pass, until it is taken away and set again. `CAIRNDB_RELAY_DEVICE_LIST_CACHE_BYTES` is 16 MiB by default here. A variable whose value is wrong makes every request fail with status 500, and the reason is in the Worker's log.
 
 ## Build and test
 
@@ -39,4 +45,4 @@ node scripts/build.ts   # the WebAssembly, into worker/pkg/
 node scripts/test.ts    # every test, in Cloudflare's own runtime
 ```
 
-`scripts/test.ts` runs the Worker's own tests, then the tests of the relay's program and of the npm package's sync against the Worker. It names the five of the program's tests that do not apply here, with the reasons. Nothing in it talks to Cloudflare.
+`scripts/test.ts` runs the Worker's own tests, then the tests of the relay's program and of the npm package's sync against the Worker. It names the program's tests that do not apply here, with the reasons. Nothing in it talks to Cloudflare.

@@ -63,3 +63,10 @@ Building phase 1 settled five things this decision left open or got wrong. The r
 - **The relay's program is its own crate inside `relay/server/`**: `relay/server/program`, crate `cairndb-relay-server`, program `cairndb-relay`. It serves the relay's logic (crate `cairndb-relay`, `relay/server`) over HTTP and WebSocket, with its store in SQLite.
 - **The logic stays a crate with no input or output**, which the sync crate's tests use without the network stack.
 - **The program is a layer of its own above the relay's logic** in `scripts/crate-layers.json`; nothing depends on it.
+
+### 2026-12-28: the relay on Cloudflare
+
+- **It is in `relay/server/cloudflare/`, not `relay/cloudflare/`**: crate `cairndb-relay-cloudflare` and a Worker in JavaScript. It is a second server of the same relay, beside the program, and uses the same logic and store; a folder beside `server/` would read as another relay.
+- **The relay's store is a crate of its own**, `relay/server/sqlite` (crate `cairndb-relay-sqlite`), since both servers keep their data with it. On Cloudflare it reaches the platform's SQLite through `relay/server/cloudflare/sqlite` (crate `cairndb-durable-sqlite`), which has the names of `rusqlite`.
+- **What both servers must do the same is in the relay's logic** (crate `cairndb-relay`): the rules of sync, the operator's settings, and how HTTP requests are read and refused. A server moves bytes, and limits what only it can: its connections and memory.
+- **In `scripts/crate-layers.json`** the store is above the logic, and both servers are above the store, in one layer.
