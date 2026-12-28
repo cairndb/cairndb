@@ -16,8 +16,8 @@ mod devices;
 mod socket;
 mod usage;
 
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use cairndb_sync::batch::Header;
@@ -25,9 +25,7 @@ use cairndb_sync::protocol::{Body, Outcome};
 use tokio::sync::Semaphore;
 
 use common::batches::{ask_for_batches, fetch, store_batches};
-use common::{
-    Folder, RelayProcess, SYNC_ID, free_port, http, log_in_again, logged_in_as_a, request,
-};
+use common::{Folder, RelayProcess, SYNC_ID, free_port, log_in_again, logged_in_as_a, request};
 use devices::{Device, Seen, database};
 use socket::ADDRESS_HEADER;
 use usage::Usage;
@@ -111,6 +109,11 @@ fn every_device_reconnects_after_a_restart() {
             .await;
             println!("{name} logged in again: {}", ms(starting.elapsed()));
         }
+        let after = load.relay_usage().await;
+        println!(
+            "relay's processor time since its start: {}",
+            ms(after.processor)
+        );
         print_times("a login after the restart", load.seen.take_logins());
         load.print_failures();
         load.writes("a write after the restart").await;
@@ -141,8 +144,11 @@ fn more_devices_than_the_connection_limit() {
         println!("{} more came: {online} are logged in", newcomers.len());
         load.print_failures();
         let asked = Instant::now();
-        let health = http(load.port, "GET /v1/health HTTP/1.1\r\nHost: x\r\n\r\n");
-        let answered = health.is_some_and(|answer| answer.ends_with("ok"));
+        let health = std::process::Command::new(env!("CARGO_BIN_EXE_cairndb-relay"))
+            .arg("health")
+            .env("CAIRNDB_RELAY_LISTEN", format!("127.0.0.1:{}", load.port))
+            .status();
+        let answered = health.unwrap().success();
         println!(
             "health check: answered {answered} after {}",
             ms(asked.elapsed())
@@ -180,24 +186,24 @@ fn a_client_that_reads_nothing_and_clients_that_ask_without_end() {
             .await;
         drop(slow);
 
-        // One WebSocket that stores batches as fast as the relay answers.
-        let mut socket = log_in_again(port, &keys).0;
-        let puts = Busy::start(
-            &load,
-            vec![Box::new(move |number| {
-                stored(&request(&mut socket, 1, put(number)))
-            })],
-        )
-        .await;
+        // Ten logins a minute are all an address may make: these are used again.
+        let sockets: Vec<_> = (0..8).map(|_| log_in_again(port, &keys).0).collect();
+        let sockets: Vec<_> = sockets
+            .into_iter()
+            .map(|socket| Arc::new(Mutex::new(socket)))
+            .collect();
+        let socket = sockets[0].clone();
+        let puts: Ask =
+            Box::new(move |number| stored(&request(&mut socket.lock().unwrap(), 1, put(number))));
+        let puts = Busy::start(&load, vec![puts]).await;
         load.writes("a write beside a client that stores without end")
             .await;
         puts.stop(&load, "batches stored").await;
 
-        for clients in [1, 4] {
-            let asking = (0..clients).map(|_| {
-                let mut socket = log_in_again(port, &keys).0;
+        for clients in [1, 4, 8] {
+            let asking = sockets[..clients].iter().cloned().map(|socket| {
                 let ask: Ask = Box::new(move |_| {
-                    let reply = request(&mut socket, 1, fetch());
+                    let reply = request(&mut socket.lock().unwrap(), 1, fetch());
                     matches!(reply, Body::Batches { .. })
                 });
                 ask
@@ -219,10 +225,13 @@ fn most_devices_leave_at_once() {
         load.connect(connections()).await;
         load.writes("a write, before they leave").await;
         let staying = load.databases.len() / 5;
+        let before = load.relay_usage().await;
         let left: usize = load.databases.drain(staying..).map(|db| db.len()).sum();
         println!("{left} devices leave");
         load.writes("a write while they leave").await;
         let after = load.relay_usage().await;
+        let used = after.processor.saturating_sub(before.processor);
+        println!("relay's processor time meanwhile: {}", ms(used));
         println!("relay's memory after: {} MiB", after.memory >> 20);
     });
 }
