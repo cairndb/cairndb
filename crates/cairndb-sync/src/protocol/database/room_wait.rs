@@ -34,6 +34,11 @@ impl RoomWait {
         *self = Self::default();
     }
 
+    /// Whether the last wait ended the longest wait ago, or longer.
+    pub(super) fn ended_long_ago(&self, now: u64) -> bool {
+        now >= self.again_at.saturating_add(LONGEST_WAIT)
+    }
+
     /// When the wait under way ends.
     pub(super) fn ends_at(&self) -> Option<u64> {
         self.is_running.then_some(self.again_at)

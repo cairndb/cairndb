@@ -216,6 +216,11 @@ impl DeviceList {
         self.entries.values()
     }
 
+    /// The hashes of the entries held, in no order.
+    pub fn hashes(&self) -> impl Iterator<Item = &Hash> {
+        self.entries.keys()
+    }
+
     /// The list without the entry `hash` and every entry held that descends from it: built
     /// again from the other entries held, each taken in again after its parents, with the
     /// returned hashes left out (`hash` first). Entries kept aside are not carried over; they
