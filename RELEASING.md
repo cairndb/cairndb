@@ -127,9 +127,9 @@ Before: step 7 passed.
 Before: the version's tag is on GitHub, and a maintainer says yes to publishing the image.
 
 1. Run the workflow [`relay-image.yml`](.github/workflows/relay-image.yml) by hand on `main`, with the version and without `publish`. It builds the image for amd64 and arm64 and checks each (`scripts/check-image.sh`). It refuses if the code of `main` is not the version's.
-2. Run it again with `publish`. It never replaces a published version.
-3. The first time only: make the package `cairndb-relay` public, in its settings on GitHub. This cannot be undone.
-4. Without a login to `ghcr.io`, run `docker run --rm ghcr.io/cairndb/cairndb-relay:<version>`: it says that `CAIRNDB_RELAY_ORIGIN` is missing.
+2. Run it again with `publish`. It never replaces a published version. If GitHub answers `denied`, look at "Package creation" in the organisation's package settings: it must allow public packages.
+3. Without a login to `ghcr.io`, run `docker run --rm ghcr.io/cairndb/cairndb-relay:<version>`: it says that `CAIRNDB_RELAY_ORIGIN` is missing.
+4. Put the new version in the image's name in `relay/server/program/deploy/compose.yaml` and `site/docs/relay/operate.md`, not before: until then, the guides would name an image that does not exist.
 
 ## If something is wrong
 

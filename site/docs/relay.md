@@ -15,13 +15,7 @@ Devices reach a relay over HTTPS only, and the relay speaks plain HTTP. So a **p
 
 ## Run it with Docker and Caddy
 
-There is no published image yet: build it from a copy of the [repository](https://github.com/cairndb/cairndb), in its root folder.
-
-```sh
-docker build -f relay/server/program/Dockerfile -t cairndb-relay .
-```
-
-This Compose file runs the relay beside Caddy, a proxy that gets and renews the certificate by itself:
+You need Docker on the server. The relay's image is on GitHub's container registry, for amd64 and arm64, and Docker fetches it by itself. This Compose file runs it beside Caddy, a proxy that gets and renews the certificate by itself:
 
 ```yaml file=../relay/server/program/deploy/compose.yaml title="compose.yaml"
 ```

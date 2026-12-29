@@ -13,7 +13,7 @@ This alpha repairs faults of the first one in pairing, in creating databases and
 - **Update every device of a database**, and the relay. The formats of the database file, of exports and of sync did not change, so there is nothing to convert on devices.
 - **Back up the relay's store first.** The relay upgrades it once, at the first start (to format 8). The relay of 0.1.0-alpha.1 refuses the upgraded store.
 - **For Rust programs that embed the relay (breaking):** `RelayStore` has new required methods (`account`, `set_account_limit`, `set_account_reserve`, `drop_account`, `sessions_after`, `oldest_mailbox`). These structs have new public fields: `BlobInfo` (`object`), `Settings` (`account_bytes`, `silence_check`) and the program's `Config` (`account_keys`). The SQLite store is now a public crate, `cairndb-relay-sqlite`.
-- **The encryption has still not been reviewed by an outside security expert.** The other [notes for 0.1.0-alpha.1](#notes-for-this-alpha) hold too, with two changes: token admission now works from the package, and the relay for Cloudflare is on npm. The relay's program and its image are still built from the repository.
+- **The encryption has still not been reviewed by an outside security expert.** The other [notes for 0.1.0-alpha.1](#notes-for-this-alpha) hold too, with two changes: token admission now works from the package, and the relay for Cloudflare is on npm. The relay's program is still built from the repository; its image was published after this release, as `ghcr.io/cairndb/cairndb-relay`.
 - **After a relay lost data, a copied computer can count changes twice** in more cases than before ([threat model](spec/threat-model.md)).
 
 ### Added

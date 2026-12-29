@@ -57,9 +57,9 @@ If you use [account limits](accounts.md), a restore also brings back the limits 
 ## Upgrade
 
 1. Back up the store. An older version refuses a store that a newer one has written, so the backup is your way back.
-2. Build the new image.
+2. Put the new version in the image's name: in `compose.yaml`, or in your `docker run` command.
 3. Stop the relay: `docker stop relay`. It tells every device to come back in 5 seconds or more (with many devices some wait longer, up to 30 seconds, so that they do not all log in at once), closes its store, and exits within about 5 seconds.
-4. Start the new image on the same volume.
+4. Start the new image on the same volume: with Compose, `docker compose up -d`; without it, remove the old container and run the command again.
 
 The project's rule for releases is that a new version reads the store of the version before it. The relay upgrades an older store when it starts, which can take a while for a large one.
 
@@ -151,7 +151,7 @@ This fits the relay program run directly on the host. With the Docker image publ
 With Docker alone, behind a proxy on the same host:
 
 ```sh
-docker run -d --name relay -e CAIRNDB_RELAY_ORIGIN=https://relay.example.org -e CAIRNDB_RELAY_ADMISSION=closed -v relay-data:/data -p 127.0.0.1:8080:8080 cairndb-relay
+docker run -d --name relay -e CAIRNDB_RELAY_ORIGIN=https://relay.example.org -e CAIRNDB_RELAY_ADMISSION=closed -v relay-data:/data -p 127.0.0.1:8080:8080 ghcr.io/cairndb/cairndb-relay:0.1.0-alpha.2
 ```
 
 - `CAIRNDB_RELAY_ORIGIN` is the address devices use, not the relay's own port: devices sign it when they log in.
