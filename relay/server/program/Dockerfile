@@ -23,6 +23,7 @@ RUN cargo build --release --locked -p cairndb-relay-server --bin cairndb-relay \
 # shell and no package manager.
 FROM gcr.io/distroless/cc-debian13@sha256:147226966a55b5d45e282d5c504872f2b0abcc2ef2a3a7eba44f8e175f872bdd
 COPY --from=build /src/target/release/cairndb-relay /usr/local/bin/cairndb-relay
+COPY LICENSE-APACHE LICENSE-MIT relay/server/program/THIRD-PARTY-NOTICES.txt /usr/share/doc/cairndb-relay/
 # An empty folder owned by the image's user, so that a new volume mounted here is writable.
 COPY --from=build --chown=nonroot:nonroot /data /data
 ENV CAIRNDB_RELAY_LISTEN=0.0.0.0:8080 \
