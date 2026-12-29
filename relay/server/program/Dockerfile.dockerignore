@@ -1,9 +1,11 @@
 # What the relay image's build leaves out of the repository: everything but the Rust
-# workspace it compiles. Build output and dependencies of other languages would make the
+# workspace it compiles and the licences. Build output and dependencies of other languages would make the
 # build's context gigabytes.
 **
 !Cargo.toml
 !Cargo.lock
+!LICENSE-APACHE
+!LICENSE-MIT
 !crates/
 !relay/
 **/target/

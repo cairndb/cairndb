@@ -122,6 +122,15 @@ Before: step 7 passed.
 1. Tag the release commit and push the tag, with the version: `git tag -a v<version> -m "<version>" <commit>`, then `git push origin v<version>`. The changelog's next draft starts from this tag.
 2. Make a GitHub release from the tag, marked as a pre-release, with the version's section of the changelog. Make its relative links absolute: they do not work there.
 
+## 9. Publish the relay's image
+
+Before: the version's tag is on GitHub, and a maintainer says yes to publishing the image.
+
+1. Run the workflow [`relay-image.yml`](.github/workflows/relay-image.yml) by hand on `main`, with the version and without `publish`. It builds the image for amd64 and arm64 and checks each (`scripts/check-image.sh`). It refuses if the code of `main` is not the version's.
+2. Run it again with `publish`. It never replaces a published version.
+3. The first time only: make the package `cairndb-relay` public, in its settings on GitHub. This cannot be undone.
+4. Without a login to `ghcr.io`, run `docker run --rm ghcr.io/cairndb/cairndb-relay:<version>`: it says that `CAIRNDB_RELAY_ORIGIN` is missing.
+
 ## If something is wrong
 
 - **Before step 6:** fix it on `main` and start again from step 1. Nothing is on npm.
