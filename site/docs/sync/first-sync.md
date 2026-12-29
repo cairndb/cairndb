@@ -5,20 +5,19 @@ description: A step-by-step first sync, with a relay on your own computer and tw
 
 # Sync two devices
 
-By the end of this page, two databases on your computer sync through a relay that you started yourself. One plays a laptop and one a phone. It takes about ten minutes, most of it building the relay.
+By the end of this page, two databases on your computer sync through a relay that you started yourself. One plays a laptop and one a phone. It takes a few minutes.
 
 You need Node 22.18 or later, Docker (or Rust), and the `cairndb` package ([install it](../getting-started/quickstart.md#1-install)).
 
 ## 1. Start a relay
 
-A **relay** is the small server that carries changes between devices. It has no published image yet, so build it from a copy of the [repository](https://github.com/cairndb/cairndb), in its root folder:
+A **relay** is the small server that carries changes between devices. With Docker, one command fetches and starts it. With Rust, build it from a copy of the [repository](https://github.com/cairndb/cairndb), in its root folder:
 
 <tabs>
 <tab label="Docker">
 
 ```sh
-docker build -f relay/server/program/Dockerfile -t cairndb-relay .
-docker run --rm -p 127.0.0.1:8080:8080 -e CAIRNDB_RELAY_ORIGIN=http://127.0.0.1:8080 -e CAIRNDB_RELAY_ADMISSION=open cairndb-relay
+docker run --rm -p 127.0.0.1:8080:8080 -e CAIRNDB_RELAY_ORIGIN=http://127.0.0.1:8080 -e CAIRNDB_RELAY_ADMISSION=open ghcr.io/cairndb/cairndb-relay:alpha
 ```
 
 </tab>
